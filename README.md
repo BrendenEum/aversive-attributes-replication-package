@@ -1,6 +1,7 @@
 # Replication package
 
 **Attention to aversive attributes can attract or repel choice depending on beliefs and context**
+
 Brenden Eum and Stephanie Smith (2026)
 
 This folder reproduces all figures, all tables, and every statistic quoted in the text and supplementary, using trial-level and dwell-level data from Study 1 and Study 2. Running the replication package starts with four data files in `data/` (a trial-level and a dwell-level dataset per study) and outputs to `figures/`, `tables/`, and `text_outputs/`. Thanks to Matt Backus for the idea of putting statistics quoted in the text as output.
