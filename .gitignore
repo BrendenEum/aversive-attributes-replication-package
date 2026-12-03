@@ -1,0 +1,5 @@
+# Folders that a run creates. The fits in intermediate/ are over 1 GB each.
+# (The installed R packages, renv/library/, are ignored by renv/.gitignore.)
+intermediate/
+smoke/
+.DS_Store

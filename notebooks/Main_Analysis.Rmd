@@ -1,0 +1,1944 @@
+---
+title: "Attention to Aversive Attributes"
+author: "Brenden Eum"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    code_folding: hide
+    theme: flatly
+---
+
+This notebook produces every figure, table and in-text statistic of the paper and of its supplement. It is the last step of the reproduction code pipeline. The reproduction code pipeline is detailed in the README, but here's a quick summary: (1) slow model fits are run first, following the numbered scripts in `code/`; (2) this notebook loads those results and computes everything else. 
+
+The notebook is organized by the order of the Results section of the paper: Basic Psychometrics, Dwell Properties, Option-Level Attention, Attribute-Level Attention, Bayesian Sequential Sampling, and Range Sensitivity. Within each section, I make figures first, then regressions and their tables, then the statistics quoted in the text (which are stored as tex files and input into the latex document; thanks to Matt Backus for this idea). Figures are saved to `figures/`, LaTeX tables to `tables/`, and the statistics quoted in the text of the paper to `text_output/`.
+
+# Preamble
+
+```{r}
+library(tidyverse)     # You like data?!
+library(glmmTMB)       # frequentist logistic mixed models
+library(lme4)          # frequentist linear mixed models
+library(brms)          # for the Bayesian attention-weight fits
+library(bayestestR)    # highest density intervals
+library(patchwork)     # combining ggplots into one figure
+library(modelsummary)  # regression tables to LaTeX
+
+# Knitr optoons
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  cache = FALSE,
+  fig.width = 8,
+  fig.height = 5,
+  dpi = 120
+)
+
+# Folders (data_dir, fit_dir, bayes_dir, fig_dir, tab_dir, text_dir) and the
+# helper functions in code/utilities/: the plot theme and plot pieces, the
+# table writer (save_tex), the snippet writer (save_text) and others.
+source(here::here("code/settings.R"))
+
+# Keep numbers in the LaTeX tables plain.
+options("modelsummary_format_numeric_latex" = "plain")
+```
+
+---
+
+# Data
+
+```{r}
+pas_raw  <- read_csv(file.path(data_dir, "main_data.csv"),      show_col_types = FALSE)
+long_raw <- read_csv(file.path(data_dir, "main_data_long.csv"), show_col_types = FALSE)
+```
+
+## Trial level
+
+One row per trial. `Subject` is already unique across studies, so it can be used directly as the grouping variable everywhere. `build_pas()` (from `code/utilities/data_helpers.R`) sets the factor levels and adds the value difference in units of 10 points, which the regressions use.
+
+```{r}
+pas <- build_pas(pas_raw)
+```
+
+## Box level
+
+Each trial has four boxes (left/right option x top/bottom attribute). Stack them so there is one row per box, with the box's attribute type, value, and dwell time. Left boxes get a side sign of +1 (looking there should push choice toward "left"), right boxes -1. `build_boxlong()` is in `code/utilities/data_helpers.R`.
+
+```{r}
+boxlong <- build_boxlong(pas)
+```
+
+## Dwell level
+
+One row per dwell (mouse hover). `FixDur` is in ms. Tag each dwell with the value and type of the box it landed on.
+
+```{r}
+long <- long_raw %>%
+  mutate(
+    WN = factor(WN, levels = c("Narrow", "Wide")),
+    fix_value = case_when(
+      FixROI == "LT" ~ VLT, FixROI == "RT" ~ VRT,
+      FixROI == "LB" ~ VLB, FixROI == "RB" ~ VRB
+    ),
+    fix_value10 = fix_value / 10,
+    fix_type = factor(if_else(FixROI %in% c("LT", "RT"), AttT, AttB),
+                      levels = c("P", "N", "B")),
+    fix_side = if_else(FixROI %in% c("LT", "LB"), "L", "R")
+  )
+```
+
+### First- and last-seen box of each trial
+
+Data transformations for the first-seen and last-seen analyses. Trials with no dwell record get NA here and drop out of those analyses.
+
+```{r}
+first_last <- long %>%
+  arrange(Study, Subject, Trial, FixNum) %>%
+  group_by(Study, Subject, Trial) %>%
+  summarise(
+    FirstSide = first(fix_side),
+    LastSide  = last(fix_side),
+    LastType  = last(fix_type),
+    .groups   = "drop"
+  )
+
+pas <- pas %>%
+  left_join(first_last, by = c("Study", "Subject", "Trial")) %>%
+  mutate(
+    # Was the first-seen option the better one? Undefined when the options tie.
+    BestSide     = case_when(Diff > 0 ~ "L", Diff < 0 ~ "R", TRUE ~ NA_character_),
+    FirstFixBest = as.integer(FirstSide == BestSide),
+    # Did the subject choose the option they looked at last?
+    ChooseLast = as.integer((LastSide == "L") == (ChooseL == 1)),
+    # Value difference from the point of view of the last-seen option
+    # (last-seen option minus the other one).
+    RelDiff_last   = if_else(LastSide == "L", VL - VR, VR - VL),
+    RelDiff10_last = RelDiff_last / 10
+  )
+```
+
+### Dwell counts per box
+
+For the share-of-dwells analysis: how many of a trial's dwells went to each box. Boxes that were never visited get a count of 0.
+
+```{r}
+fix_counts <- long %>% count(Study, Subject, Trial, FixROI, name = "n_fix")
+fix_total  <- long %>% count(Study, Subject, Trial, name = "n_trial")
+
+box_grid <- boxlong %>%
+  transmute(Study, Subject, Trial, WN, FixROI = box, type, value, value10 = value / 10) %>%
+  left_join(fix_counts, by = c("Study", "Subject", "Trial", "FixROI")) %>%
+  left_join(fix_total,  by = c("Study", "Subject", "Trial")) %>%
+  filter(!is.na(n_trial)) %>%                 # trials with no dwell record drop out
+  mutate(
+    n_fix = replace_na(n_fix, 0L),
+    share = n_fix / n_trial
+  )
+```
+
+---
+
+# Basic Psychometrics
+
+Choice as a function of the value difference between options, and response time as a function of difficulty (best minus worst option value). Points and lineranges are means and SE over participant means.
+
+```{r}
+pdata_choice <- pas %>%
+  group_by(Study, Subject, WN, Diff) %>%
+  summarise(y_subject = mean(ChooseL), .groups = "drop") %>%
+  group_by(Study, WN, Diff) %>%
+  summarise(y = mean(y_subject), se = sd(y_subject) / sqrt(n()), .groups = "drop")
+
+p_choice <- ggplot(pdata_choice, aes(x = Diff, y = y, color = WN, shape = WN)) +
+  facet_wrap(~ Study, labeller = study_labels) +
+  geom_vline(xintercept = 0,   linetype = "dotted", color = "grey50") +
+  geom_hline(yintercept = 0.5, linetype = "dotted", color = "grey50") +
+  geom_line(linewidth = .linewidth, position = wn_dodge) +
+  geom_pointrange(aes(ymin = y - se, ymax = y + se), size = pt_size, linewidth = .linewidth,
+                  position = wn_dodge) +
+  #stat_smooth(method = "glm", method.args = list(family = "binomial"), se = FALSE, linewidth = .linewidth) +
+  wn_scales +
+  labs(x = "Value Difference (L - R)", y = "Pr(Choose Left)") +
+  .myPlot + strip_style + legend_right +
+  scale_y_continuous(breaks = seq(0, 1, by = 0.5), labels = scales::percent_format(accuracy = 1))
+```
+
+```{r}
+pdata_rt <- pas %>%
+  group_by(Study, Subject, WN, Difficulty) %>%
+  summarise(y_subject = mean(RT), .groups = "drop") %>%
+  group_by(Study, WN, Difficulty) %>%
+  summarise(y = mean(y_subject), se = sd(y_subject) / sqrt(n()), .groups = "drop")
+
+p_rt <- ggplot(pdata_rt, aes(x = Difficulty, y = y, color = WN, shape = WN)) +
+  facet_wrap(~ Study, labeller = study_labels) +
+  geom_line(linewidth = .linewidth, position = wn_dodge) +
+  geom_pointrange(aes(ymin = y - se, ymax = y + se), size = pt_size, linewidth = .linewidth, position = wn_dodge) +
+  #stat_smooth(method = "lm", se = FALSE, linewidth = .linewidth) +
+  wn_scales +
+  labs(x = "Best - Worst Value", y = "Response Time (s)") +
+  .myPlot + strip_style + no_strip + legend_right +
+  coord_cartesian(ylim = c(4, 10))
+```
+
+```{r, fig.width=2 * .figw, fig.height=2 * .figh}
+# 2 rows (choice, RT) x 2 columns (Study 1, Study 2).
+fig_psych <- (p_choice / p_rt) +
+  plot_layout(guides = "collect")
+
+ggsave(file.path(fig_dir, "basic_psychometrics.pdf"), fig_psych, width = 2 * .figw, height = 2 * .figh)
+fig_psych
+```
+
+## Range Sensitivity Simulations
+
+We simulate choices from four models of value noramlization on two hypothetical studies built from our own trials, then run the same choice regression on each simulated data set. Each model lives in its own script under `code/simulation/`, with the shared pieces (trial sets, participants, choice rule) in `simulate_normalized_choices.R`. Each hypothetical study is one range condition with 60 real trials (20 per block type, drawn from both studies) and 260 participants, matching Study 2.
+
+```{r}
+source(here::here("code/simulation/simulate_range_normalization.R"))
+source(here::here("code/simulation/simulate_context_divisive_normalization.R"))
+source(here::here("code/simulation/simulate_trial_divisive_normalization.R"))
+source(here::here("code/simulation/simulate_rank_normalization.R"))
+
+sim_design       <- design_values(pas)       # the six values per type and condition
+sim_trials       <- make_trial_sets(pas)     # 60 real trials per condition
+sim_participants <- draw_participants()      # 260 per condition
+
+# The four models, named as the figure will label them. All four simulate the
+# same participants on the same trials.
+sim_model_names <- c("Range Normalization", "Context Divisive Normalization",
+                     "Trial Divisive Normalization", "Rank Normalization")
+
+sim_range   <- simulate_range_normalization(sim_trials, sim_participants, sim_design) %>%
+  mutate(Model = "Range Normalization")
+sim_context <- simulate_context_divisive_normalization(sim_trials, sim_participants, sim_design) %>%
+  mutate(Model = "Context Divisive Normalization")
+sim_trial   <- simulate_trial_divisive_normalization(sim_trials, sim_participants, sim_design) %>%
+  mutate(Model = "Trial Divisive Normalization")
+sim_rank    <- simulate_rank_normalization(sim_trials, sim_participants, sim_design) %>%
+  mutate(Model = "Rank Normalization")
+
+sim_data <- bind_rows(sim_range, sim_context, sim_trial, sim_rank) %>%
+  mutate(Model = factor(Model, levels = sim_model_names))
+```
+
+```{r}
+sim_stats <- data.frame()
+for (m in sim_model_names) {
+  fit <- glmmTMB(ChooseL ~ Diff10 * WN + (1 + Diff10 | Subject),
+                 data = filter(sim_data, Model == m), family = binomial)
+  coefs <- summary(fit)$coefficients$cond
+  sim_stats <- rbind(sim_stats, data.frame(
+    Model        = m,
+    slope_narrow = coefs["Diff10", "Estimate"],
+    slope_wide   = coefs["Diff10", "Estimate"] + coefs["Diff10:WNWide", "Estimate"],
+    interaction  = coefs["Diff10:WNWide", "Estimate"],
+    se           = coefs["Diff10:WNWide", "Std. Error"],
+    p            = coefs["Diff10:WNWide", "Pr(>|z|)"]
+  ))
+}
+# Annotation in the figure: which condition is steeper, and the p-value of the
+# difference in slope (the Diff10:WNWide interaction). fmt_p (text_helpers.R)
+# gives three decimals, or scientific notation when p is below .001 and three
+# decimals would read 0.000 (e.g. "p = 8e-15").
+sim_stats$label <- NA_character_
+for (i in 1:nrow(sim_stats)) {
+  steeper <- ifelse(sim_stats$interaction[i] < 0, "Narrow steeper than Wide", "Wide steeper than Narrow")
+  sim_stats$label[i] <- paste0(steeper, " (", fmt_p(sim_stats$p[i]), ")")
+}
+sim_stats$Model <- factor(sim_stats$Model, levels = sim_model_names)
+sim_stats
+```
+
+```{r, fig.width=2 * .figw, fig.height=2 * .figh}
+# 2 x 2 panels, one per model, formatted like the choice row of the basic
+# psychometrics figure. Points are means across simulated participants with
+# standard errors; the annotation in the bottom right of each panel says which
+# condition is steeper and the p-value of the difference in slope.
+pdata_sim <- sim_data %>%
+  group_by(Model, Subject, WN, Diff) %>%
+  summarise(y_subject = mean(ChooseL), .groups = "drop") %>%
+  group_by(Model, WN, Diff) %>%
+  summarise(y = mean(y_subject), se = sd(y_subject) / sqrt(n()), .groups = "drop")
+
+fig_range_sim <- ggplot(pdata_sim, aes(x = Diff, y = y, color = WN, shape = WN)) +
+  facet_wrap(~ Model, ncol = 2) +
+  geom_vline(xintercept = 0,   linetype = "dotted", color = "grey50") +
+  geom_hline(yintercept = 0.5, linetype = "dotted", color = "grey50") +
+  geom_line(linewidth = .linewidth, position = wn_dodge) +
+  geom_pointrange(aes(ymin = y - se, ymax = y + se), size = pt_size, linewidth = .linewidth,
+                  position = wn_dodge) +
+  geom_text(data = sim_stats, aes(x = Inf, y = -Inf, label = label), inherit.aes = FALSE,
+            hjust = 1.05, vjust = -0.6, size = .strip_pt * .fontscale / .pt) +
+  wn_scales +
+  labs(x = "Value Difference (L - R)", y = "Pr(Choose Left)") +
+  .myPlot + strip_style + legend_right +
+  scale_y_continuous(breaks = seq(0, 1, by = 0.5), labels = scales::percent_format(accuracy = 1))
+
+ggsave(file.path(fig_dir, "range_sensitivity_simulations.pdf"), fig_range_sim, width = 2 * .figw, height = 2 * .figh)
+fig_range_sim
+```
+
+## Regressions
+
+One model per outcome, pooled across both studies. Choice on value difference, and RT on difficulty, each interacted with range and with study. Study 1 and Narrow are the reference levels. Random intercepts and slopes by subject. 
+
+```{r}
+d <- pas %>% mutate(Study = factor(Study))   # 1 / 2 -> "1" / "2", reference "1"
+
+fit_choice <- glmmTMB(
+  ChooseL ~ Diff10 * WN * Study + (1 + Diff10 | Subject),
+  data = d, family = binomial
+)
+
+fit_rt <- lmer(
+  RT ~ Difficulty10 * WN * Study + (1 + Difficulty10 || Subject),
+  data = d, control = lmerControl(optimizer = "bobyqa")
+)
+
+# One panel per model, with the random-effect SDs in the note.
+tab <- list(
+  "Panel A: Choice" = freq_columns(fit_choice, "Frequentist (glmmTMB)"),
+  "Panel B: RT"     = freq_columns(fit_rt,     "Frequentist (lme4)")
+)
+note <- sd_note(list("Panel A" = sds_freq(fit_choice), "Panel B" = sds_freq(fit_rt)))
+save_tex(tab, "basic_psychometrics", note)
+```
+
+## Text Output
+
+```{r}
+# Study 2 minus Study 1 difference in the choice slope on value difference
+# (log-odds per 10 points), per range. Diff10:Study2 is the Narrow
+# difference; Wide adds the Diff10:WNWide:Study2 interaction.
+save_text(paste0(
+  "$\\beta^{\\text{Value Diff., Narrow}}_{\\text{Study 2 - Study 1}} = ", fmt_coef(fit_choice, "Diff10:Study2"), "$; ",
+  "$\\beta^{\\text{Value Diff., Wide}}_{\\text{Study 2 - Study 1}} = ", fmt_coef(fit_choice, c("Diff10:Study2", "Diff10:WNWide:Study2")), "$"
+), "choice_accuracy")
+```
+
+```{r}
+# Wide minus Narrow difference in the choice slope on value difference
+# (log-odds per 10 points), per study. Diff10:WNWide is the Study 1
+# difference; Study 2 adds the Diff10:WNWide:Study2 interaction.
+save_text(paste0(
+  "$\\beta^{\\text{Value Diff., Wide - Narrow}}_{\\text{Study 1}} = ", fmt_coef(fit_choice, "Diff10:WNWide"), "$; ",
+  "$\\beta^{\\text{Value Diff., Wide - Narrow}}_{\\text{Study 2}} = ", fmt_coef(fit_choice, c("Diff10:WNWide", "Diff10:WNWide:Study2")), "$"
+), "choice_range_slope")
+```
+
+```{r}
+# Study 2 minus Study 1 response time (s) from the pooled RT model. Study 1
+# and Narrow are the reference levels, so this is the difference at Narrow
+# and a value difference of 0.
+save_text(paste0("$\\Delta_{\\text{Study 2 - Study 1}} = ", fmt_coef(fit_rt, "Study2"), "\\ \\text{s}$"),
+          "rt_study_level")
+```
+
+```{r}
+# Study 2 minus Study 1 difference in the RT slope on difficulty (s per 10
+# points): the Difficulty x Study interaction.
+save_text(paste0("$\\beta^{\\text{Difficulty}}_{\\text{Study 2 - Study 1}} = ", fmt_coef(fit_rt, "Difficulty10:Study2"), "$"),
+          "rt_study_slope")
+```
+
+```{r}
+# Wide minus Narrow response time (s) per study. WNWide is the Study 1
+# difference; Study 2 adds the WNWide:Study2 interaction.
+save_text(paste0(
+  "$\\Delta^{\\text{Wide - Narrow}}_{\\text{Study 1}} = ", fmt_coef(fit_rt, "WNWide"), "$; ",
+  "$\\Delta^{\\text{Wide - Narrow}}_{\\text{Study 2}} = ", fmt_coef(fit_rt, c("WNWide", "WNWide:Study2")), "$"
+), "rt_range_level")
+```
+
+```{r}
+# Is Study 2 faster only because its subjects had more practice (60 trials
+# vs 30)? Mean RT per subject over a window of trial numbers.
+subj_rt <- function(s, trials) {
+  pas %>%
+    filter(Study == s, Trial %in% trials) %>%
+    group_by(Subject) %>%
+    summarise(rt = mean(RT), .groups = "drop") %>%
+    pull(rt)
+}
+rt_s1       <- subj_rt(1, 1:30)   # all of Study 1
+rt_s2_early <- subj_rt(2, 1:30)
+rt_s2_late  <- subj_rt(2, 31:60)
+
+# Welch t-tests, Study 2 minus Study 1 (s): Study 2's later trials first,
+# then the trials where both studies had the same amount of practice.
+save_text(paste(
+  fmt_ttest(rt_s2_late,  rt_s1, sup = "\\text{Trials 31--60 vs. 1--30}",
+            sub = "Study 2 - Study 1", unit = "\\ \\text{s}"),
+  fmt_ttest(rt_s2_early, rt_s1, sup = "\\text{Trials 1--30 vs. 1--30}",
+            sub = "Study 2 - Study 1", unit = "\\ \\text{s}"),
+  sep = "; "), "rt_familiarity")
+```
+
+---
+
+# Dwell Properties
+
+How attention was allocated before asking how it relates to choice: where the first dwell went, how long individual dwells lasted, and how often each box was revisited.
+
+```{r}
+# Pr(the first-seen option is the better one), by difficulty.
+pdata_first <- pas %>%
+  filter(!is.na(FirstFixBest)) %>%
+  group_by(Study, Subject, WN, Difficulty) %>%
+  summarise(y_subject = mean(FirstFixBest), .groups = "drop") %>%
+  group_by(Study, WN, Difficulty) %>%
+  summarise(y = mean(y_subject), se = sd(y_subject) / sqrt(n()), .groups = "drop")
+
+# One plot per study; the "Study s" title goes over each half of the combined
+# figure. 
+p_first <- list()
+for (s in 1:2) {
+  p_first[[s]] <- ggplot(pdata_first %>% filter(Study == s),
+                         aes(x = Difficulty, y = y, color = WN, shape = WN)) +
+    geom_hline(yintercept = 0.5, linetype = "dotted", color = "grey50") +
+    geom_line(linewidth = .linewidth, position = wn_dodge) +
+    geom_pointrange(aes(ymin = y - se, ymax = y + se), size = pt_size, linewidth = .linewidth, position = wn_dodge) +
+    #stat_smooth(method = "glm", method.args = list(family = "binomial"), se = FALSE, linewidth = .linewidth) +
+    wn_scales +
+    labs(x = "Best - Worst Value", y = "Pr(First-Seen Is Best)", title = paste("Study", s)) +
+    .myPlot + strip_style + study_title + legend_right + theme(legend.direction = "vertical") +
+    coord_cartesian(ylim = c(0, 1), xlim = c(0, 40)) +
+    scale_y_continuous(breaks = seq(0, 1, by = 0.5), labels = scales::percent_format(accuracy = 1))
+}
+```
+
+```{r}
+# Mean duration of a single dwell, by the type and value of the box.
+pdata_dur <- long %>%
+  mutate(fix_type = factor(fix_type, levels = c("N", "B", "P"))) %>%
+  group_by(Study, Subject, WN, fix_type, fix_value) %>%
+  summarise(y_subject = mean(FixDur), .groups = "drop") %>%
+  group_by(Study, WN, fix_type, fix_value) %>%
+  summarise(y = mean(y_subject), se = sd(y_subject) / sqrt(n()), .groups = "drop")
+
+p_dur <- list()
+for (s in 1:2) {
+  p_dur[[s]] <- ggplot(pdata_dur %>% filter(Study == s),
+                       aes(x = fix_value, y = y, color = WN, shape = WN)) +
+    facet_wrap(~ fix_type, scales = "free_x", labeller = type_labels) +
+    geom_line(linewidth = .linewidth, position = wn_dodge) +
+    geom_pointrange(aes(ymin = y - se, ymax = y + se), size = pt_size, linewidth = .linewidth, position = wn_dodge) +
+    #stat_smooth(method = "lm", se = FALSE, linewidth = .linewidth) +
+    wn_scales +
+    labs(x = "Attribute Value", y = "Mean Dwell Duration (ms)") +
+    .myPlot + type_strip_style + legend_right + theme(legend.direction = "vertical") +
+    coord_cartesian(ylim = c(475, 850)) +
+    scale_x_continuous(breaks = x_attr_breaks) 
+}
+```
+
+```{r}
+# Share of a trial's dwells that went to a box, by its type and value.
+pdata_share <- box_grid %>%
+  mutate(type = factor(type, levels = c("N", "B", "P"))) %>%
+  group_by(Study, Subject, WN, type, value) %>%
+  summarise(y_subject = mean(share), .groups = "drop") %>%
+  group_by(Study, WN, type, value) %>%
+  summarise(y = mean(y_subject), se = sd(y_subject) / sqrt(n()), .groups = "drop")
+
+p_share <- list()
+for (s in 1:2) {
+  p_share[[s]] <- ggplot(pdata_share %>% filter(Study == s),
+                         aes(x = value, y = y, color = WN, shape = WN)) +
+    facet_wrap(~ type, scales = "free_x", labeller = type_labels) +
+    geom_hline(yintercept = 0.25, linetype = "dotted", color = "grey50") +
+    geom_line(linewidth = .linewidth, position = wn_dodge) +
+    geom_pointrange(aes(ymin = y - se, ymax = y + se), size = pt_size, linewidth = .linewidth, position = wn_dodge) +
+    #stat_smooth(method = "lm", se = FALSE, linewidth = .linewidth) +
+    wn_scales +
+    labs(x = "Attribute Value", y = "Mean Share of Dwells") +
+    .myPlot + type_strip_style + legend_right + theme(legend.direction = "vertical") +
+    coord_cartesian(ylim = c(0.2, 0.3)) +
+    scale_y_continuous(breaks = seq(0, 1, by = 0.05), labels = scales::percent_format(accuracy = 1)) +
+    scale_x_continuous(breaks = x_attr_breaks)
+}
+```
+
+```{r, fig.width=2 * .figw, fig.height=3 * .figh}
+# 3 rows x 2 columns (Study 1, Study 2).
+fig_fix <- ((p_first[[1]] | p_first[[2]]) /
+            (p_dur[[1]]   | p_dur[[2]]) /
+            (p_share[[1]] | p_share[[2]])) +
+  plot_layout(guides = "collect")
+
+ggsave(file.path(fig_dir, "dwell_properties.pdf"), fig_fix, width = 2 * .figw, height = 3 * .figh)
+fig_fix
+```
+
+## Regressions
+
+One model per panel above, pooled across both studies with study crossed with
+every other predictor (Study 1 and Narrow are the reference levels, as in the
+psychometrics models).
+
+```{r dwell-regressions}
+d_trial <- pas      %>% filter(!is.na(FirstFixBest)) %>% mutate(Study = factor(Study))
+d_fix   <- long     %>% filter(FixDur > 0)           %>% mutate(Study = factor(Study))
+d_box   <- box_grid %>% mutate(Study = factor(Study))
+
+fit_first <- glmmTMB(
+  FirstFixBest ~ Difficulty10 * WN * Study + (1 + Difficulty10 || Subject),
+  data = d_trial, family = binomial
+)
+
+fit_dur <- lmer(
+  log(FixDur) ~ fix_type * fix_value10 * WN * Study + (1 | Subject),
+  data = d_fix
+)
+
+fit_share <- lmer(
+  share ~ type * value10 * WN * Study + (1 | Subject),
+  data = d_box
+)
+
+# One panel per model. Value effects on the share are a few thousandths, so
+# that panel gets four decimals.
+tab <- list(
+  "Panel A: First-Seen Is Best"  = freq_columns(fit_first, "Frequentist (glmmTMB)"),
+  "Panel B: log Dwell Duration"  = freq_columns(fit_dur,   "Frequentist (lme4)"),
+  "Panel C: Share of Dwells"     = freq_columns(fit_share, "Frequentist (lme4)", digits = 4)
+)
+note <- sd_note(list("Panel A" = sds_freq(fit_first), "Panel B" = sds_freq(fit_dur),
+                     "Panel C" = sds_freq(fit_share)))
+save_tex(tab, "dwell_properties", note)
+```
+
+## Text Output
+
+The statistics quoted in the Dwell Properties paragraphs of the paper.
+
+```{r}
+# Dwell duration by attribute type (log units, vs. appetitive) from the
+# pooled log-duration model, per study. Study 1 is the reference level, so
+# Study 2 adds the type x Study2 interaction. Evaluated at the model's
+# reference point (Narrow, value 0).
+out <- c()
+for (s in 1:2) {
+  for (tt in c("N", "B")) {
+    terms <- c(paste0("fix_type", tt), if (s == 2) paste0("fix_type", tt, ":Study2"))
+    out <- c(out, paste0("$\\beta^{\\text{", tt, " - P}}_{\\text{Study ", s, "}} = ", fmt_coef(fit_dur, terms), "$"))
+  }
+}
+save_text(paste(out, collapse = ", "), "dwelldur_type")
+```
+
+```{r}
+# Slope of log dwell duration on attribute value (per 10 points), per
+# type and study. P is the reference type and Study 1 the reference study,
+# so N and B add their type x value interaction and Study 2 adds the Study2
+# interactions.
+out <- c()
+for (s in 1:2) {
+  for (tt in c("N", "B", "P")) {
+    terms <- c("fix_value10",
+               if (tt != "P") paste0("fix_type", tt, ":fix_value10"),
+               if (s == 2) "fix_value10:Study2",
+               if (s == 2 && tt != "P") paste0("fix_type", tt, ":fix_value10:Study2"))
+    out <- c(out, paste0("$\\beta^{\\text{value, ", tt, "}}_{\\text{Study ", s, "}} = ", fmt_coef(fit_dur, terms), "$"))
+  }
+}
+save_text(paste(out, collapse = ", "), "dwelldur_value")
+```
+
+```{r}
+# Wide minus Narrow log dwell duration per study, from the pooled model
+# (Study 2 adds the WNWide:Study2 interaction).
+save_text(paste0(
+  "$\\Delta^{\\text{Wide - Narrow}}_{\\text{Study 1}} = ", fmt_coef(fit_dur, "WNWide"), "$, ",
+  "$\\Delta^{\\text{Wide - Narrow}}_{\\text{Study 2}} = ", fmt_coef(fit_dur, c("WNWide", "WNWide:Study2")), "$"
+), "dwelldur_range")
+```
+
+```{r}
+# Slope of dwell share on attribute value (share per 10 value points),
+# per type and study, from the pooled share model. P is the reference type
+# and Study 1 the reference study, so N and B add their type x value
+# interaction and Study 2 adds the Study2 interactions.
+out <- c()
+for (s in 1:2) {
+  for (tt in c("N", "B", "P")) {
+    terms <- c("value10",
+               if (tt != "P") paste0("type", tt, ":value10"),
+               if (s == 2) "value10:Study2",
+               if (s == 2 && tt != "P") paste0("type", tt, ":value10:Study2"))
+    out <- c(out, paste0("$\\beta^{\\text{value, ", tt, "}}_{\\text{Study ", s, "}} = ", fmt_coef(fit_share, terms, digits = 4), "$"))
+  }
+}
+save_text(paste(out, collapse = ", "), "share_value")
+```
+
+```{r text-share-type}
+# Mean share of dwells per subject and attribute type (percentage
+# points), then paired t-tests P vs B and B vs N within each study.
+sh_subj <- box_grid %>%
+  group_by(Study, Subject, type) %>%
+  summarise(sh = 100 * mean(share), .groups = "drop") %>%
+  pivot_wider(names_from = type, values_from = sh)
+out <- c()
+for (s in 1:2) {
+  d <- sh_subj %>% filter(Study == s)
+  out <- c(out,
+    fmt_ttest(d$P, d$B, sup = "\\text{P - B}", sub = paste("Study", s), unit = "\\ \\text{pp}", paired = TRUE),
+    fmt_ttest(d$B, d$N, sup = "\\text{B - N}", sub = paste("Study", s), unit = "\\ \\text{pp}", paired = TRUE))
+}
+save_text(paste(out, collapse = "; "), "share_type")
+```
+
+---
+
+# Option-Level Attention
+
+The standard option-level attentional biases.
+
+## Net dwell bias
+
+Corrected choice is the actual choice minus the probability of choosing left predicted from value alone, so it is zero on average and any dependence on dwell time is attention doing work beyond value.
+
+```{r}
+pas$CorrChoice <- NA_real_
+for (s in 1:2) {
+  rows <- pas$Study == s
+  value_only <- glm(ChooseL ~ Diff, data = pas[rows, ], family = binomial)
+  pas$CorrChoice[rows] <- pas$ChooseL[rows] -
+    predict(value_only, newdata = pas[rows, ], type = "response")
+}
+
+# Bin net dwell time (left minus right, seconds) into 0.5 s bins, pooling the
+# tails beyond +/- 3 s. Each bin is plotted at its mean net dwell time.
+bin_breaks <- c(-Inf, seq(-3, 3, by = 0.5), Inf)
+pas <- pas %>% mutate(DwellDiff_bin = cut(DwellDiff, breaks = bin_breaks))
+
+pdata_netfix <- pas %>%
+  filter(!is.na(DwellDiff_bin)) %>%
+  group_by(Study, Subject, WN, DwellDiff_bin) %>%
+  summarise(y_subject = mean(CorrChoice), x_subject = mean(DwellDiff), .groups = "drop") %>%
+  group_by(Study, WN, DwellDiff_bin) %>%
+  summarise(
+    x  = mean(x_subject),
+    y  = mean(y_subject),
+    se = sd(y_subject) / sqrt(n()),
+    .groups = "drop"
+  )
+
+# One plot per study.
+p_netfix <- list()
+for (s in 1:2) {
+  p_netfix[[s]] <- ggplot(pdata_netfix %>% filter(Study == s),
+                          aes(x = x, y = y, color = WN, shape = WN)) +
+    geom_vline(xintercept = 0, linetype = "dotted", color = "grey50") +
+    geom_hline(yintercept = 0, linetype = "dotted", color = "grey50") +
+    geom_line(linewidth = .linewidth) +
+    geom_pointrange(aes(ymin = y - se, ymax = y + se), size = pt_size, linewidth = .linewidth) +
+    wn_scales +
+    labs(x = "Net Dwell Time to Left (s)", y = "Corrected Pr(Choose Left)", title = paste("Study", s)) +
+    .myPlot + strip_style + study_title + legend_right +
+    coord_cartesian(xlim = c(-1.25, 1.25), expand = c(top = TRUE, right = FALSE, bottom = TRUE, left = FALSE)) +
+    scale_y_continuous(breaks = seq(-0.2, 0.2, by = 0.1), labels = scales::percent_format(accuracy = 1)) 
+}
+```
+
+## Last-seen bias
+
+Probability of choosing the option that was seen last, as a function of howmuch better that option was than the other one, split by the attribute type of the box that was seen last.
+
+```{r}
+pdata_last <- pas %>%
+  filter(!is.na(LastSide)) %>%
+  mutate(LastType = factor(LastType, levels = c("N", "B", "P"))) %>%
+  group_by(Study, Subject, WN, LastType, RelDiff_last) %>%
+  summarise(y_subject = mean(ChooseLast), .groups = "drop") %>%
+  group_by(Study, WN, LastType, RelDiff_last) %>%
+  summarise(y = mean(y_subject), se = sd(y_subject) / sqrt(n()), .groups = "drop")
+
+# Facets are the attribute type of the box that was seen last.
+p_last <- list()
+for (s in 1:2) {
+  p_last[[s]] <- ggplot(pdata_last %>% filter(Study == s),
+                        aes(x = RelDiff_last, y = y, color = WN, shape = WN)) +
+    facet_wrap(~ LastType, labeller = type_labels) +
+    geom_vline(xintercept = 0,   linetype = "dotted", color = "grey50") +
+    geom_hline(yintercept = 0.5, linetype = "dotted", color = "grey50") +
+    geom_line(linewidth = .linewidth, position = wn_dodge) +
+    geom_pointrange(aes(ymin = y - se, ymax = y + se), size = pt_size, linewidth = .linewidth, position = wn_dodge) +
+    #stat_smooth(method = "glm", method.args = list(family = "binomial"), se = FALSE, linewidth = .linewidth) +
+    wn_scales +
+    labs(x = "Value Difference (Last-Seen - Other)", y = "Pr(Choose Last-Seen)") +
+    .myPlot + type_strip_style + legend_right
+}
+```
+
+```{r, fig.width=2 * .figw, fig.height=2 * .figh}
+# 2 rows x 2 columns (Study 1, Study 2).
+fig_option <- ((p_netfix[[1]] | p_netfix[[2]]) /
+               (p_last[[1]]   | p_last[[2]])) +
+  plot_layout(guides = "collect")
+
+ggsave(file.path(fig_dir, "option_level_attention.pdf"), fig_option, width = 2 * .figw, height = 2 * .figh)
+fig_option
+```
+
+## Regressions
+
+Pooled across studies, with study crossed with every other predictor (Study 1 and Narrow are the reference levels).
+
+```{r}
+d <- pas %>% mutate(Study = factor(Study))
+
+fit_netfix <- glmmTMB(
+  ChooseL ~ Diff10 * DwellDiff * WN * Study + (1 + Diff10 | Subject),
+  data = d, family = binomial
+)
+
+fit_last <- glmmTMB(
+  ChooseLast ~ RelDiff10_last * LastType * WN * Study + (1 + RelDiff10_last | Subject),
+  data = d %>% filter(!is.na(LastSide)), family = binomial
+)
+
+# One panel per model.
+tab <- list(
+  "Panel A: Choose Left"      = freq_columns(fit_netfix, "Frequentist (glmmTMB)"),
+  "Panel B: Choose Last-Seen" = freq_columns(fit_last,   "Frequentist (glmmTMB)")
+)
+note <- sd_note(list("Panel A" = sds_freq(fit_netfix), "Panel B" = sds_freq(fit_last)))
+save_tex(tab, "option_level_attention", note)
+```
+
+## Text Output
+
+The statistics quoted in the Option-Level Attention paragraphs of the paper.
+
+```{r}
+# Effect of net dwell time to left (log-odds per s) on choosing left,
+# holding value constant, per study. Study 2 adds the DwellDiff:Study2
+# interaction.
+save_text(paste0(
+  "$\\beta^{\\text{Dwell}}_{\\text{Study 1}} = ", fmt_coef(fit_netfix, "DwellDiff"), "$, ",
+  "$\\beta^{\\text{Dwell}}_{\\text{Study 2}} = ", fmt_coef(fit_netfix, c("DwellDiff", "DwellDiff:Study2")), "$"
+), "netfix_dwell")
+```
+
+```{r}
+# Wide minus Narrow difference in the net-dwell effect, per study (Study 2
+# adds the three-way interaction with Study2).
+save_text(paste0(
+  "$\\beta^{\\text{Dwell} \\times \\text{Wide}}_{\\text{Study 1}} = ", fmt_coef(fit_netfix, "DwellDiff:WNWide"), "$, ",
+  "$\\beta^{\\text{Dwell} \\times \\text{Wide}}_{\\text{Study 2}} = ", fmt_coef(fit_netfix, c("DwellDiff:WNWide", "DwellDiff:WNWide:Study2")), "$"
+), "netfix_range")
+```
+
+```{r}
+# Log-odds of choosing the last-seen option at equal value, for every
+# type x range cell and study (P, Narrow and Study 1 are the reference
+# levels; other cells add the matching main effects and interactions).
+cells <- tibble()
+for (s in 1:2) {
+  for (rng in c("Narrow", "Wide")) {
+    for (tt in c("P", "N", "B")) {
+      terms <- c("(Intercept)",
+                 if (tt != "P") paste0("LastType", tt),
+                 if (rng == "Wide") "WNWide",
+                 if (tt != "P" && rng == "Wide") paste0("LastType", tt, ":WNWide"),
+                 if (s == 2) "Study2",
+                 if (s == 2 && tt != "P") paste0("LastType", tt, ":Study2"),
+                 if (s == 2 && rng == "Wide") "WNWide:Study2",
+                 if (s == 2 && tt != "P" && rng == "Wide") paste0("LastType", tt, ":WNWide:Study2"))
+      ci <- coef_ci(fit_last, terms)
+      cells <- bind_rows(cells, tibble(Study = s, type = tt, WN = rng,
+                                       estimate = ci[["estimate"]], lo = ci[["lo"]], hi = ci[["hi"]]))
+    }
+  }
+}
+cells
+
+# Report the smallest and largest cell of each study.
+out <- c()
+for (s in 1:2) {
+  d <- cells %>% filter(Study == s)
+  for (r in list(d[which.min(d$estimate), ], d[which.max(d$estimate), ])) {
+    out <- c(out, paste0("$\\beta^{\\text{Last, ", r$type, ", ", r$WN, "}}_{\\text{Study ", s, "}} = ", fmt_ci(r$estimate, r$lo, r$hi), "$"))
+  }
+}
+save_text(paste(out, collapse = ", "), "lastseen_bias")
+```
+
+---
+
+# Attribute-Level Attention
+
+The central analysis. A **signed attention weight** is the effect of one second of dwell on a box on the log-odds of choosing that box's option, holding the values of all four boxes constant. One weight per (type x value) cell, with partial pooling: every subject gets their own weight per cell, but we report the population weight. Positive means attention pulls choice toward the attended option; negative means it pushes choice away.
+
+These are the only Bayesian regressions in the paper. With a random slope per subject for every one of the 18 cells, maximum likelihood (glmmTMB) did not converge and pushed several cell variances to zero; the weakly informative priors and partial pooling in brms keep the cell weights well behaved.
+
+See the paper for details, but we run three attention weight models: (1) the main one in the paper; (2) a by-study version that checks whether pooling the two studies is reasonable; and (3) a pre-registered version that uses three signed values instead of one utility per value, which is technically incorrect if there are value encoding effects and so we relegate it to the supplementary. Each model is fit separately for Narrow and Wide.
+
+Each saved fit is a file that's >1 GB. We read the six fits one at a time, take the FOUR THINGS the rest of this section needs, and remove the fit from memory again:
+
+- the posterior draws of the population-level coefficients, for the figures, tables, and text
+- the posterior medians of the random-effect SDs, for the table notes
+- the number of trials and the Bayesian R2, for the bottom of the tables
+- the convergence diagnostics of every parameter, to report the checks
+
+This can take a few minutes to compute per fit!
+
+```{r}
+# The name of each fit in this notebook, and its file in intermediate/brm_fits/.
+fit_files <- c(
+  "Main, Narrow"           = "attention_weights_main_narrow",
+  "Main, Wide"             = "attention_weights_main_wide",
+  "By study, Narrow"       = "attention_weights_by_study_narrow",
+  "By study, Wide"         = "attention_weights_by_study_wide",
+  "Pre-registered, Narrow" = "attention_weights_preregistered_narrow",
+  "Pre-registered, Wide"   = "attention_weights_preregistered_wide"
+)
+
+fit_draws <- list()   # draws of the population-level coefficients (b_...)
+fit_sds   <- list()   # posterior medians of the random-effect SDs
+fit_gof   <- list()   # number of trials and Bayesian R2
+fit_diag  <- list()   # Rhat and effective sample sizes of every parameter, and the divergent transitions
+for (nm in names(fit_files)) {
+  fit <- readRDS(file.path(fit_dir, paste0(fit_files[[nm]], ".rds")))
+  fit_draws[[nm]] <- as_draws_df(fit, variable = "^b_", regex = TRUE)
+  fit_sds[[nm]]   <- sds_brms(fit)
+  fit_gof[[nm]]   <- gof_brms(fit)
+  fit_diag[[nm]]  <- list(diag        = posterior::summarise_draws(fit, "rhat", "ess_bulk", "ess_tail"),
+                          divergences = sum(nuts_params(fit, pars = "divergent__")$Value))
+  rm(fit)
+  gc()
+}
+
+# The draws of each model as a list with one entry per range condition, which
+# is how the code below asks for them (e.g. main_draws[["Narrow"]]).
+main_draws    <- list(Narrow = fit_draws[["Main, Narrow"]],           Wide = fit_draws[["Main, Wide"]])
+bystudy_draws <- list(Narrow = fit_draws[["By study, Narrow"]],       Wide = fit_draws[["By study, Wide"]])
+prereg_draws  <- list(Narrow = fit_draws[["Pre-registered, Narrow"]], Wide = fit_draws[["Pre-registered, Wide"]])
+```
+
+## Figures
+
+### Attention weights of the data
+
+The posterior median and 95% HDI of every cell's attention weight in the main model, Narrow and Wide.
+
+```{r}
+weights_data_main <- tibble()
+for (rng in c("Narrow", "Wide")) {
+  cells <- names(main_draws[[rng]]) %>% str_subset("^b_[PNB]_(neg|pos)[0-9]+$") %>% str_remove("^b_")
+  for (cell in cells) {
+    x <- aw_draws(main_draws, rng, cell)
+    h <- bayestestR::hdi(x, ci = 0.95)
+    weights_data_main <- bind_rows(weights_data_main, tibble(WN = rng, cell = cell, estimate = median(x), lo = h$CI_low, hi = h$CI_high))
+  }
+}
+# Add each cell's attribute type and value (parse_cells), for plotting.
+weights_data_main <- parse_cells(weights_data_main) %>% mutate(WN = factor(WN, levels = c("Narrow", "Wide")))
+weights_data_main
+```
+
+### Bayesian model
+
+The attention weights that the main Bayesian model (one prior per range condition, with loss aversion) produces out of sample. 
+
+12-fold cross-validation, blocks of five trials per subject, every fold fit from scratch. Ten replicates of one choice per trial are drawn from predicted choice probabilities. Each replicate is run through the same regression as the data. `read_simulated_weights()` (`code/utilities/brms_helpers.R`) pools the ten fits by stacking their draws (the average of their posteriors) and takes the median and 95% HDI of every cell weight. The figure draws only the medians. We use medians since that's what brms reports too, though in previous papers I've reported maximum a posteriori (MAP) estimates and means. I've been recently convinced that medians are more robust to occasional extreme outlier draws.
+
+```{r}
+weights_model <- read_simulated_weights("cond_lam")
+weights_model
+```
+
+### Sampling noise
+
+A participant's sampling noise $\sigma_x$ is drawn from a log-normal distribution: $\log \sigma_x \sim \mathcal{N}(\mu, \tau^2)$, with
+$\mu$ and $\tau$ fitted separately for each range condition. Both are stored in `intermediate/bayesian_model/fit_cond_lam.rds`. 
+
+```{r, fig.width=1 * .figw, fig.height=1 * .figh}
+# The fit of the main model to all trials (from step 02).
+bayes_fit <- readRDS(file.path(bayes_dir, "fit_cond_lam.rds"))
+
+# Right end of the x-axis. Less than 1% of either distribution lies beyond it.
+noise_max <- 30
+
+# The density of each condition's log-normal on a fine grid of sigma values,
+# and its median, exp(mu), with the height of the density there (which is
+# where the dashed line stops).
+noise_density <- tibble()
+noise_median  <- tibble()
+for (rng in c("Narrow", "Wide")) {
+  mu    <- bayes_fit$mu[[rng]]
+  tau   <- bayes_fit$tau[[rng]]
+  sigma <- seq(0, noise_max, length.out = 500)
+  noise_density <- bind_rows(noise_density, tibble(WN = rng, sigma = sigma,   density = dlnorm(sigma,   mu, tau)))
+  noise_median  <- bind_rows(noise_median,  tibble(WN = rng, sigma = exp(mu), density = dlnorm(exp(mu), mu, tau)))
+}
+noise_density <- noise_density %>% mutate(WN = factor(WN, levels = c("Narrow", "Wide")))
+noise_median  <- noise_median  %>% mutate(WN = factor(WN, levels = c("Narrow", "Wide")))
+
+# The value of each median, written next to the point where its dashed line
+# meets the top of the area.
+noise_median <- noise_median %>% mutate(label = sprintf("%.2f", sigma))
+
+# The densities are drawn as filled areas with no outline, and a dashed line
+# runs from the axis up to the top of each area at its median.
+p_sampling_noise <- ggplot(noise_density, aes(x = sigma, y = density)) +
+  geom_area(aes(fill = WN), alpha = noise_alpha, position = "identity") +
+  # The dashed lines come after the areas, so they are drawn in front of them.
+  geom_segment(data = noise_median, aes(xend = sigma, y = 0, yend = density, color = WN),
+               linetype = "dashed", linewidth = .linewidth) +
+  geom_text(data = noise_median, aes(label = label, color = WN),
+            hjust = -0.15, vjust = -0.3, fontface = "bold",
+            size = .tick_pt * .fontscale / .pt, show.legend = FALSE) +
+  scale_color_manual(name = "Range", values = .wn_colors) +
+  scale_fill_manual(name = "Range", values = .wn_colors) +
+  labs(x = "Sampling Noise", y = "Density") +
+  .myPlot +
+  theme(legend.position = "inside", legend.position.inside = c(0.98, 0.98),
+        legend.justification = c(1, 1), legend.direction = "vertical") +
+  coord_cartesian(xlim = c(0, noise_max),
+                  expand = c(top = TRUE, right = TRUE, bottom = FALSE, left = FALSE)) +
+  scale_x_continuous(breaks = c(0, noise_max / 2, noise_max))
+
+# One panel: half the width of the other figures (include it at half the
+# text width in the paper, so that its text prints at the usual size).
+ggsave(file.path(fig_dir, "sampling_noise.pdf"), p_sampling_noise, width = 1 * .figw, height = 1 * .figh)
+p_sampling_noise
+```
+
+### Belief distributions
+
+What an agent believes about an attribute's value before and after looking at it, separately for the Narrow and the Wide condition. Each posterior is colored by what attention does at that value. If the prior mean lies inside the posterior's 95% HDI, the belief has not clearly moved away from the prior and the attentional effect is null (grey). Otherwise a posterior below the prior mean is one where attention repels choice (red), and one above it is one where attention attracts choice (green).
+
+```{r, fig.width=2 * .figw * 3 / 4, fig.height=2 * .figh}
+# Both range conditions. prior_means is named by condition, which is how
+# plot_overlay() wants it. 
+legend_keys <- list("Narrow" = belief_levels, "Wide" = character(0))
+belief_panels <- list()
+prior_means   <- c()
+for (rng in c("Narrow", "Wide")) {
+  belief_panels[[rng]] <- make_belief_panels(rng, bayes_fit, boxlong, legend_keys[[rng]])
+  prior_means[rng]     <- belief_panels[[rng]]$prior_mean
+  cat("\n", rng, ": prior mean ", round(prior_means[[rng]], 2), "\n", sep = "")
+  print(belief_panels[[rng]]$demo)
+}
+# Narrow on top of Wide, as in the figure.
+print(belief_panels$Narrow$plot / belief_panels$Wide$plot)
+
+# A second set of belief panels, for supplementary figure. The figure stacks the attribute types vertically, so that posteriors for the same value can bee compared by looking down a column.
+same_value_boxes <- tibble(
+  type  = c("N", "N", "B", "B", "P", "P"),
+  value = c(-30, -5, -5, 10, 10, 30)
+)
+belief_panels_same <- list()
+for (rng in c("Narrow", "Wide")) {
+  belief_panels_same[[rng]] <- list()
+  cat("\n", rng, ", same values\n", sep = "")
+  for (ty in c("N", "B", "P")) {
+    belief_panels_same[[rng]][[ty]] <- make_belief_panels(rng, bayes_fit, boxlong, legend_keys[[rng]],
+                                                         demo_boxes = same_value_boxes, stacked = TRUE, types = ty)
+    print(belief_panels_same[[rng]][[ty]]$demo)
+  }
+}
+```
+
+### Combined figure
+
+```{r, fig.width=2 * .figw, fig.height=2 * .figh}
+# Three rows of panels, four columns wide (the first three columns are the
+# three attribute types, the fourth holds each row's legend).
+#   Row 1: the attention weights 
+#   Row 2: the model's prior and two demonstration posteriors per attribute
+#          type in the Narrow condition
+#   Row 3: the same for the Wide condition
+row1 <- plot_overlay(weights_data_main, weights_model, NULL, "Attention Weight", c(-0.5, 0.5),
+                     prior_mean = prior_means)
+
+# Row 1's legend, as an object of its own for the fourth column (left-aligned
+# like the legends of the belief rows). Row 1 is then drawn without it.
+range_legend <- cowplot::get_legend(row1 + theme(legend.justification = c(0, 0.5)))
+row1         <- row1 + theme(legend.position = "none")
+
+# Two columns: the three attribute types (three quarters of the width) and
+# the legends. The plots fill the layout row by row.
+fig_attr <- row1 + wrap_elements(full = range_legend) +
+  belief_panels$Narrow$plot + wrap_elements(full = belief_panels$Narrow$legend) +
+  belief_panels$Wide$plot   + wrap_elements(full = belief_panels$Wide$legend) +
+  plot_layout(ncol = 2, widths = c(3, 1))
+ggsave(file.path(fig_dir, "attribute_level_attention.pdf"), fig_attr, width = 2 * .figw, height = 2 * .figh)
+fig_attr
+
+# The supplementary figure shows the posteriors of the same values as a column of three stacked panels (aversive, ambivalent, appetitive) for the Narrow condition, one for the Wide condition, and their legend in a third column.
+same_narrow <- stack_panels(belief_panels_same$Narrow$N$plot, belief_panels_same$Narrow$B$plot, belief_panels_same$Narrow$P$plot)
+same_wide   <- stack_panels(belief_panels_same$Wide$N$plot,   belief_panels_same$Wide$B$plot,   belief_panels_same$Wide$P$plot)
+fig_attr_same <- wrap_plots(same_narrow, same_wide, wrap_elements(full = belief_panels_same$Narrow$N$legend),
+                            ncol = 3, widths = c(3, 3, 2))
+ggsave(file.path(fig_dir, "attribute_level_attention_by_same_values.pdf"), fig_attr_same, width = 2 * .figw, height = 2 * .figh)
+fig_attr_same
+```
+
+### Precision from attention channel
+
+The second channel: attention makes the estimate of a value less noisy, which pushes choice toward the better option. The figure shows the share of trials in which the option that carries the box is the better option, as a function of the box's attribute value, separately for each range condition and attribute type.
+
+```{r, fig.width=2 * .figw, fig.height=2 * .figh}
+# One row per box of every trial with unequal option values, and whether the
+# option that carries the box is the better option. Diff is the left minus the
+# right total value and side_sign is +1 for a box on the left and -1 for a box
+# on the right, so side_sign * Diff is positive when the box's option is better.
+better_share <- boxlong %>%
+  left_join(pas %>% select(Subject, Trial, Diff), by = c("Subject", "Trial")) %>%
+  filter(Diff != 0) %>%
+  mutate(in_better = side_sign * Diff > 0) %>%
+  group_by(WN, type, value) %>%
+  summarise(share = mean(in_better), trials = n(), .groups = "drop") %>%
+  mutate(type = factor(as.character(type), levels = c("N", "B", "P")))
+better_share %>% mutate(share = round(share, 2)) %>% as.data.frame()
+
+# "Precision Attracts" and "Precision Repels" are written in the aversive
+# panels only, on the right, where those panels have no values.
+precision_labels <- tibble(
+  type  = factor("N", levels = c("N", "B", "P")),
+  label = c("Precision Attracts", "Precision Repels"),
+  y     = c(Inf, -Inf),
+  vjust = c(1.5, -0.6),
+  color = c(attract_color, repel_color)
+)
+
+# One panel per range condition and attribute type.
+better_panels <- list()
+for (rng in c("Narrow", "Wide")) {
+  better_panels[[rng]] <- list()
+  for (ty in c("N", "B", "P")) {
+    d <- better_share %>% filter(WN == rng, type == ty)
+    better_panels[[rng]][[ty]] <- ggplot(d, aes(x = value, y = share)) +
+      facet_wrap(~ type, labeller = type_labels) +
+      annotate("rect", xmin = -Inf, xmax = Inf, ymin = 0.5,  ymax = Inf, fill = attract_color, alpha = shade_alpha) +
+      annotate("rect", xmin = -Inf, xmax = Inf, ymin = -Inf, ymax = 0.5, fill = repel_color,   alpha = shade_alpha) +
+      geom_hline(yintercept = 0.5, linetype = "dotted", color = "grey50") +
+      geom_text(data = precision_labels %>% filter(type == ty), aes(x = Inf, y = y, label = label, vjust = vjust),
+                hjust = 1.05, color = precision_labels$color[precision_labels$type == ty], alpha = label_alpha,
+                fontface = "bold", size = shade_pt * .fontscale / .pt, inherit.aes = FALSE) +
+      geom_line(color = "grey30", linewidth = 0.5 * .linewidth) +
+      geom_point(shape = 21, color = "grey30", fill = "white", size = 5, stroke = 1.5) +
+      scale_y_continuous(breaks = c(0, 0.5, 1), labels = scales::percent_format(accuracy = 1)) +
+      scale_x_continuous(breaks = seq(-50, 50, 10)) +
+      labs(x = "Attribute Value", y = "Share of Trials in the Better Option", title = rng) +
+      .myPlot + study_title +
+      theme(strip.background = element_blank(), strip.text = element_text(size = .title_pt * .fontscale)) +
+      coord_cartesian(xlim = attr_xlim, ylim = c(0, 1), expand = c(top = FALSE, right = FALSE, bottom = FALSE, left = FALSE))
+  }
+}
+
+# Narrow on the left and Wide on the right, the attribute types stacked.
+fig_better <- wrap_plots(
+  stack_panels(better_panels$Narrow$N, better_panels$Narrow$B, better_panels$Narrow$P),
+  stack_panels(better_panels$Wide$N,   better_panels$Wide$B,   better_panels$Wide$P),
+  ncol = 2
+)
+ggsave(file.path(fig_dir, "better_option_share_by_value.pdf"), fig_better, width = 2 * .figw, height = 2 * .figh)
+fig_better
+```
+
+### Attention weights by study
+
+The attention weights of the by-study model, one panel per study, Narrow and Wide overlaid (supplementary `figures/attribute_level_attention_by_study.pdf`).
+
+```{r, fig.width=2 * .figw, fig.height=1 * .figh}
+# Median and 95% HDI of every cell's attention weight, by range condition and
+# study. Study 1 is the reference level of the model, so its weight is the
+# cell's coefficient.
+weights_bystudy <- tibble()
+for (rng in c("Narrow", "Wide")) {
+  d     <- bystudy_draws[[rng]]
+  cells <- names(d) %>% str_subset("^b_[PNB]_(neg|pos)[0-9]+$") %>% str_remove("^b_")
+  for (s in 1:2) {
+    for (cell in cells) {
+      if (s == 1) {
+        x <- d[[paste0("b_", cell)]]
+      } else {
+        x <- d[[paste0("b_", cell)]] + d[[paste0("b_", cell, ":Study2")]]
+      }
+      h <- bayestestR::hdi(x, ci = 0.95)
+      weights_bystudy <- bind_rows(weights_bystudy, tibble(
+        Study = s, WN = rng, cell = cell, estimate = median(x), lo = h$CI_low, hi = h$CI_high
+      ))
+    }
+  }
+}
+weights_bystudy <- parse_cells(weights_bystudy) %>% mutate(WN = factor(WN, levels = c("Narrow", "Wide")))
+
+# One panel per study, Narrow and Wide overlaid.
+p_study1 <- plot_by_range(weights_bystudy %>% filter(Study == 1), "Study 1", "Attention Weight", c(-0.5, 0.5))
+p_study2 <- plot_by_range(weights_bystudy %>% filter(Study == 2), "Study 2", "Attention Weight", c(-0.5, 0.5))
+fig <- (p_study1 | p_study2) + plot_layout(guides = "collect")
+ggsave(file.path(fig_dir, "attribute_level_attention_by_study.pdf"), fig, width = 2 * .figw, height = 1 * .figh)
+fig
+```
+
+### Attention weights of the pre-registered model
+
+The attention weights of the pre-registered model, one panel per study, Narrow and Wide overlaid (supplementary, `figures/attribute_level_attention_preregistered.pdf`).
+
+```{r, fig.width=2 * .figw, fig.height=1 * .figh}
+# Median and 95% HDI of every cell's attention weight, by range condition and
+# study. Study 1 is the reference level of the model, so its weight is the
+# cell's coefficient.
+weights_prereg <- tibble()
+for (rng in c("Narrow", "Wide")) {
+  d     <- prereg_draws[[rng]]
+  cells <- names(d) %>% str_subset("^b_[PNB]_(neg|pos)[0-9]+$") %>% str_remove("^b_")
+  for (s in 1:2) {
+    for (cell in cells) {
+      if (s == 1) {
+        x <- d[[paste0("b_", cell)]]
+      } else {
+        x <- d[[paste0("b_", cell)]] + d[[paste0("b_", cell, ":Study2")]]
+      }
+      h <- bayestestR::hdi(x, ci = 0.95)
+      weights_prereg <- bind_rows(weights_prereg, tibble(
+        Study = s, WN = rng, cell = cell, estimate = median(x), lo = h$CI_low, hi = h$CI_high
+      ))
+    }
+  }
+}
+weights_prereg <- parse_cells(weights_prereg) %>% mutate(WN = factor(WN, levels = c("Narrow", "Wide")))
+
+# One panel per study, Narrow and Wide overlaid.
+p_study1 <- plot_by_range(weights_prereg %>% filter(Study == 1), "Study 1", "Attention Weight", c(-0.5, 0.5))
+p_study2 <- plot_by_range(weights_prereg %>% filter(Study == 2), "Study 2", "Attention Weight", c(-0.5, 0.5))
+fig <- (p_study1 | p_study2) + plot_layout(guides = "collect")
+ggsave(file.path(fig_dir, "attribute_level_attention_preregistered.pdf"), fig, width = 2 * .figw, height = 1 * .figh)
+fig
+```
+
+## Tables
+
+**Main model.** Population-level coefficients.
+
+```{r}
+panel_a <- list()
+panel_b <- list()
+sds     <- list()
+for (rng in c("Narrow", "Wide")) {
+  nm    <- paste0("Main, ", rng)                      # this fit's name in fit_files
+  coefs <- order_cells(tidy_brms(main_draws[[rng]]))
+  is_w  <- str_detect(coefs$term, "^[PNB]_(neg|pos)[0-9]+$")   # the attention weights
+  # Panel A also lists each type's reference: its lowest value, whose utility
+  # is fixed at zero by construction and so has no coefficient in the fit. It
+  # is the one cell of the type that has a weight but no utility.
+  cells   <- coefs$term[is_w]
+  ref     <- cells[!paste0("U_", cells) %in% coefs$term]
+  stopifnot(length(ref) == 3)   # one per type
+  ref_row <- tibble(term = paste0("U_", ref), estimate = 0, conf.low = NA_real_, conf.high = NA_real_,
+                    text = "0 (reference)")
+  utilities <- order_cells(bind_rows(coefs[!is_w, ], ref_row))
+  # The fit statistics go under Panel B, at the bottom of the table.
+  panel_a[[rng]] <- table_columns(utilities, tibble(), c("ref" = rng))[[1]]
+  panel_b[[rng]] <- table_columns(coefs[is_w, ],  fit_gof[[nm]], c("ref" = rng))[[1]]
+  s <- fit_sds[[nm]]
+  sds[[paste0(rng, ", utilities")]] <- s[str_detect(names(s), "^U_")]
+  sds[[paste0(rng, ", weights")]]   <- s[!str_detect(names(s), "^U_")]
+}
+tab <- list(
+  "Panel A: Utility of each value, relative to the lowest value of its type" = panel_a,
+  "Panel B: Attention weight per second of dwell"                            = panel_b
+)
+# Rows in type and value order over the union of both ranges' cells (left to
+# itself, modelsummary would put the Wide-only values at the bottom).
+all_cells <- unique(unlist(lapply(main_draws, function(d) {
+  names(d) %>% str_subset("^b_[PNB]_(neg|pos)[0-9]+$") %>% str_remove("^b_")
+})))
+row_order <- c("Intercept", "Study 2", label_term(all_cells[cell_order(all_cells)]))
+save_tex(tab, "attribute_level_attention",
+         sd_note(sds, intro = paste("A blank cell is a value that does not occur in that range condition.",
+                                    "Random-effect SDs across subjects (posterior medians).")),
+         ci_inline = TRUE, coef_order = row_order)
+```
+
+**By-study model.** One table per range condition, laid out like the main table but with the Study 1 coefficient and its Study 2 interaction as the columns.
+
+```{r}
+# One table per range, laid out like the main table (Panel A utilities,
+# Panel B weights) but with the Study 1 coefficient and its Study 2
+# interaction as the columns.
+for (rng in c("Narrow", "Wide")) {
+  nm    <- paste0("By study, ", rng)                  # this fit's name in fit_files
+  coefs <- order_cells(tidy_brms(bystudy_draws[[rng]]))
+  is_w  <- str_detect(coefs$term, "^[PNB]_(neg|pos)[0-9]+(:Study2)?$")   # the attention weights
+  # Each type's reference (its lowest value) has no utility coefficient in
+  # either study: its Study 1 utility and its Study 2 shift are both zero by
+  # construction, so Panel A prints "0 (reference)" in both columns.
+  cells   <- unique(str_remove(coefs$term[is_w], ":Study2$"))
+  ref     <- cells[!paste0("U_", cells) %in% coefs$term]
+  stopifnot(length(ref) == 3)   # one per type
+  ref_row <- tibble(term = c(paste0("U_", ref), paste0("U_", ref, ":Study2")),
+                    estimate = 0, conf.low = NA_real_, conf.high = NA_real_, text = "0 (reference)")
+  utilities <- order_cells(bind_rows(coefs[!is_w, ], ref_row))
+  # The fit statistics go under Panel B only. table_columns() gives the
+  # second column a placeholder Num.Obs. row, which would print as an empty
+  # row under Panel A, so Panel A's columns get no fit statistics at all.
+  panel_a <- table_columns(utilities, tibble(), study_columns)
+  for (k in seq_along(panel_a)) panel_a[[k]]$glance <- tibble()
+  tab <- list(
+    "Panel A: Utility of each value, relative to the lowest value of its type" = panel_a,
+    "Panel B: Attention weight per second of dwell" =
+      table_columns(coefs[is_w, ], fit_gof[[nm]], study_columns)
+  )
+  s    <- fit_sds[[nm]]
+  note <- sd_note(list("Utilities" = s[str_detect(names(s), "^U_")], "Weights" = s[!str_detect(names(s), "^U_")]),
+                  intro = "Random-effect SDs across subjects (posterior medians).")
+  save_tex(tab, paste0("attribute_level_attention_by_study_", tolower(rng)), note, ci_inline = TRUE)
+}
+```
+
+**Pre-registered model.** One table per range condition: the Study 1 coefficient and its Study 2 interaction.
+
+```{r}
+# One table per range: the Study 1 coefficient and its Study 2 interaction.
+for (rng in c("Narrow", "Wide")) {
+  nm   <- paste0("Pre-registered, ", rng)             # this fit's name in fit_files
+  tab  <- table_columns(order_cells(tidy_brms(prereg_draws[[rng]])), fit_gof[[nm]], study_columns)
+  note <- sd_note(list(fit_sds[[nm]]), intro = "Random-effect SDs across subjects (posterior medians).")
+  save_tex(tab, paste0("attribute_level_attention_weights_preregistered_", tolower(rng)), note, ci_inline = TRUE)
+}
+```
+
+## Text Output
+
+The attention weights quoted in the Attribute-Level Attention paragraphs of the paper. The functions that write the paper's notation (`omega_text()` and the others) are in `code/utilities/text_helpers.R`.
+
+```{r}
+# The two lowest aversive values of each range: -30, -25 (Narrow); -50, -40 (Wide).
+save_text(omega_text(main_draws, list(Narrow = c("N_neg30", "N_neg25"), Wide = c("N_neg50", "N_neg40"))), "attn_N_lowest")
+# The two middle values: -20, -15 (Narrow); -30, -20 (Wide).
+save_text(omega_text(main_draws, list(Narrow = c("N_neg20", "N_neg15"), Wide = c("N_neg30", "N_neg20"))), "attn_N_middle")
+# The two highest (still negative) values, -10 and -5 in both ranges.
+save_text(omega_text(main_draws, list(Narrow = c("N_neg10", "N_neg5"), Wide = c("N_neg10", "N_neg5"))), "attn_N_highest")
+# -30 is the lowest value in Narrow but a middle value in Wide: the Narrow
+# minus Wide difference.
+save_text(omega_diff_text(main_draws, "N_neg30"), "attn_N_neg30_diff")
+```
+
+```{r}
+# The two highest appetitive values of each range: 25, 30 (Narrow); 40, 50 (Wide).
+save_text(omega_text(main_draws, list(Narrow = c("P_pos25", "P_pos30"), Wide = c("P_pos40", "P_pos50"))), "attn_P_highest")
+# The two lowest appetitive values, 5 and 10 in both ranges.
+save_text(omega_text(main_draws, list(Narrow = c("P_pos5", "P_pos10"), Wide = c("P_pos5", "P_pos10"))), "attn_P_lowest")
+# 30 is the highest value in Narrow but a middle value in Wide: the Narrow
+# minus Wide difference.
+save_text(omega_diff_text(main_draws, "P_pos30"), "attn_P_pos30_diff")
+```
+
+```{r}
+# Ambivalent minus appetitive at the positive values both types take
+# (5, 10, 15 in Narrow; 5, 10, 20 in Wide), and ambivalent minus aversive at
+# the negative values both take (-15, -10, -5 in Narrow; -20, -10, -5 in Wide).
+save_text(omega_type_diff_text(main_draws, boxlong, "B", "P"), "attn_B_P_compare")
+save_text(omega_type_diff_text(main_draws, boxlong, "B", "N"), "attn_B_N_compare")
+```
+
+The statistics of the by-study model, quoted in the supplement.
+
+```{r}
+# How well the two studies agree under the utility model?
+by_study <- weights_bystudy %>%
+  select(WN, cell, Study, estimate) %>%
+  pivot_wider(names_from = Study, values_from = estimate, names_prefix = "S")
+# Pearson correlation of the 36 cell medians, with the p-value of its t-test (34 df).
+ct <- cor.test(by_study$S1, by_study$S2)
+save_text(sprintf("$r = %.2f$, $%s$", ct$estimate, fmt_p(ct$p.value)), "attn_bystudy_corr")
+
+# A Study 2 interaction
+bystudy_label <- function(rng, par) {
+  sym  <- if (str_detect(par, "^U_")) "u" else "\\omega"
+  cell <- str_remove(par, "^U_")
+  v    <- str_extract(cell, "[0-9]+$")
+  if (str_detect(cell, "_neg")) v <- paste0("-", v)
+  paste0(sym, "^{\\text{", rng, "}}_{\\text{", str_sub(cell, 1, 1), "}, \\text{Study 2} - \\text{Study 1}}(", v, ")")
+}
+
+# Narrow first, then Wide; within a range, the cells in type and value order.
+n_excl <- c(weights = 0, utilities = 0)
+n_tot  <- c(weights = 0, utilities = 0)
+sig    <- list(weights = c(), utilities = c())
+for (rng in names(bystudy_draws)) {
+  d    <- bystudy_draws[[rng]]
+  pars <- names(d) %>% str_subset("^b_(U_)?[PNB]_(neg|pos)[0-9]+:Study2$") %>% str_remove("^b_") %>% str_remove(":Study2$")
+  for (par in pars[cell_order(pars)]) {
+    x <- d[[paste0("b_", par, ":Study2")]]
+    h <- bayestestR::hdi(x, ci = 0.95)
+    k <- if (str_detect(par, "^U_")) "utilities" else "weights"
+    n_tot[[k]] <- n_tot[[k]] + 1
+    if (h$CI_low > 0 || h$CI_high < 0) {
+      n_excl[[k]] <- n_excl[[k]] + 1
+      sig[[k]]    <- c(sig[[k]], paste0("$", bystudy_label(rng, par), " = ", fmt_post(x), "$"))
+    }
+  }
+}
+cat(sprintf("%d of %d weight and %d of %d utility interactions exclude 0\n",
+            n_excl[["weights"]], n_tot[["weights"]], n_excl[["utilities"]], n_tot[["utilities"]]))
+save_text(paste(sig$weights,   collapse = ", "), "attn_bystudy_siginteractions")
+```
+
+```{r}
+# Average Study 2 - Study 1 difference in the attention weights over the 18
+# cells of each range condition
+out <- c()
+for (rng in c("Narrow", "Wide")) {
+  d    <- bystudy_draws[[rng]]
+  pars <- names(d) %>% str_subset("^b_[PNB]_(neg|pos)[0-9]+:Study2$")
+  avg  <- rep(0, nrow(d))
+  for (p in pars) avg <- avg + d[[p]] / length(pars)
+  out  <- c(out, paste0("$\\bar{\\omega}^{\\text{", rng, "}}_{\\text{Study 2} - \\text{Study 1}} = ",
+                        fmt_post(avg), "$"))
+}
+save_text(paste(out, collapse = ", "), "attn_bystudy_mean_diff")
+```
+
+The statistic of the pre-registered model, quoted in the supplement.
+
+```{r}
+# How well the two studies agree in the pre-registered model?
+by_study <- weights_prereg %>%
+  select(WN, cell, Study, estimate) %>%
+  pivot_wider(names_from = Study, values_from = estimate, names_prefix = "S")
+n_excl <- 0
+for (rng in names(prereg_draws)) {
+  d <- prereg_draws[[rng]]
+  for (v in names(d) %>% str_subset("^b_[PNB]_(neg|pos)[0-9]+:Study2$")) {
+    h <- bayestestR::hdi(d[[v]], ci = 0.95)
+    if (h$CI_low > 0 || h$CI_high < 0) n_excl <- n_excl + 1
+  }
+}
+save_text(sprintf("$r = %.2f$ across the %d cells; %d of %d $\\times$ Study 2 interactions exclude 0",
+                  cor(by_study$S1, by_study$S2), nrow(by_study), n_excl, nrow(by_study)),
+          "attn_prereg_agreement")
+```
+
+## Convergence of the Bayesian regressions
+
+Checks the two sentences in the paper's Methods: (1) every Bayesian model
+converged with no divergent transitions, and (2) every group-level parameter
+and subject-level random effect had $\hat{R} < 1.01$ and an effective sample
+size above 1,000.
+
+```{r}
+# b_ are the group-level parameters, r_ the subject-level random effects. Everything else (the random-effect
+# SDs and correlations, lp__, lprior) is left out.
+level_of <- function(variable) case_when(
+  str_starts(variable, "b_") ~ "group",
+  str_starts(variable, "r_") ~ "subject",
+  TRUE                       ~ "not checked"
+)
+
+# Rhat and the bulk and tail effective sample sizes of every parameter of
+# every fit, plus the fit's divergent transitions.
+diags <- fit_diag
+for (rng in c("Narrow", "Wide")) {
+  files <- list.files(fit_dir, full.names = TRUE,
+                      pattern = paste0("^attention_weights_simulated_cond_lam_", tolower(rng), "_rep[0-9]+_draws\\.rds$"))
+  for (f in files) {
+    x  <- readRDS(f)
+    nm <- paste0("Simulated choices, ", rng, ", ", str_extract(basename(f), "rep[0-9]+"))
+    diags[[nm]] <- list(diag = x$summary, divergences = x$n_divergent)
+  }
+}
+
+# One row per fit and level: the number of parameters, the divergent
+# transitions, the largest Rhat, the smallest effective sample size (bulk or
+# tail) and how many parameters miss either threshold.
+conv      <- tibble()
+conv_fail <- tibble()
+for (nm in names(diags)) {
+  d <- diags[[nm]]$diag %>%
+    mutate(level = level_of(variable)) %>%
+    filter(level != "not checked")
+  for (lv in c("group", "subject")) {
+    x <- d %>% filter(level == lv)
+    if (nrow(x) == 0) next
+    conv <- bind_rows(conv, tibble(
+      model = nm, level = lv, parameters = nrow(x), divergences = diags[[nm]]$divergences,
+      max_rhat = max(x$rhat), min_ess = min(c(x$ess_bulk, x$ess_tail)),
+      rhat_misses = sum(round(x$rhat, 2) > 1.01),   # Rhat as it would be reported, to two decimals
+      ess_misses  = sum(x$ess_bulk <= 1000 | x$ess_tail <= 1000)
+    ))
+  }
+  conv_fail <- bind_rows(conv_fail, d %>%
+    filter(round(rhat, 2) > 1.01 | ess_bulk <= 1000 | ess_tail <= 1000) %>%
+    mutate(model = nm) %>% select(model, level, variable, rhat, ess_bulk, ess_tail))
+}
+print(conv %>% mutate(max_rhat = round(max_rhat, 4), min_ess = round(min_ess)) %>% as.data.frame())
+
+# The parameters that miss a threshold, worst Rhat first.
+if (nrow(conv_fail) == 0) {
+  cat("No checked parameter misses a threshold.\n")
+} else {
+  cat(nrow(conv_fail), "checked parameter(s) miss a threshold:\n")
+  print(conv_fail %>% arrange(desc(rhat)) %>% as.data.frame(), digits = 5)
+}
+
+# The verdict on the two sentences.
+cat(sprintf("No divergent transitions in any model: %s (total %d)\n",
+            if (all(conv$divergences == 0)) "PASS" else "FAIL", sum(conv$divergences[!duplicated(conv$model)])))
+cat(sprintf("Rhat < 1.01 (rounded to two decimals) and ESS > 1000 for every group-level parameter and subject-level random effect: %s (largest Rhat %.4f, smallest ESS %.0f)\n",
+            if (nrow(conv_fail) == 0) "PASS" else "FAIL", max(conv$max_rhat), min(conv$min_ess)))
+```
+
+---
+
+# Bayesian Sequential Sampling
+
+The paper's computational model: its fits, its parameter recovery, the comparison of its variants, and the statistics quoted in the model sections of the paper and of the supplement. (Two of the model's figures are drawn in the Attribute-Level Attention section above, because they share panels with the data.)
+
+The model code is in `code/model/`. The replication package pipeline fits it before this notebook is run. Below are the model fitting scripts and a short description:
+
+- `code/model/bayesian_model.R`: the model and its choice probabilities (exact, computed on a grid of utility values by `code/model/exact_choice_prob.cpp`, C++ via Rcpp)
+- `code/model/fit_bayesian_model.R`: maximum-likelihood fitting and cross-validation, and the list of variants
+- `code/02_fit_bayesian_model.R`: fits every variant to all trials, and every fold of its cross-validation (every fold is a full refit)
+- `code/03_recover_parameters.R`: parameter recovery for the main model
+- `code/04_collect_bayesian_model.R`: puts the folds and the recovery data sets together
+- `code/08_simulate_choices.R` and `code/09_fit_attention_weights_simulated.R`: the attention-weight regression (brms) on every variant's simulated choices
+
+This section loads what those scripts saved in `intermediate/bayesian_model/`
+and `intermediate/brm_fits/`.
+
+```{r}
+source(here::here("code/model/bayesian_model.R"))
+source(here::here("code/model/fit_bayesian_model.R"))
+bayes_variants <- bayesian_variants()
+str(bayes_variants, max.level = 1)
+```
+
+## Fits
+
+Every variant is fit to all trials, then refit 12 times, fold $k$ leaving out the $k$-th block of five trial positions of every subject and predicting the held-out trials from each subject's posterior over $\sigma$ given their training trials. Every fold is fit from scratch by the same three stages on the training trials, so nothing from the full fit enters a fold. The zero and flat priors go through the same stages.
+
+```{r}
+# For every variant: its fit to all trials (bayes_fits) and its
+# cross-validation (bayes_cv), as saved by scripts 02 and 04.
+bayes_fits <- list()
+bayes_cv   <- list()
+for (name in names(bayes_variants)) {
+  bayes_fits[[name]] <- readRDS(file.path(bayes_dir, paste0("fit_", name, ".rds")))
+  bayes_cv[[name]]   <- readRDS(file.path(bayes_dir, paste0("cv_", name, ".rds")))
+}
+names(bayes_fits)
+```
+
+Convergence: Nelder-Mead stops when the relative spread of the objective over
+the simplex falls below $10^{-7}$ (script 0) or at the cap on function
+evaluations (script 1).
+
+```{r}
+bayes_conv <- tibble()
+for (name in names(bayes_fits)) {
+  f  <- bayes_fits[[name]]
+  fp <- bayes_cv[[name]]$fold_params
+  bayes_conv <- bind_rows(bayes_conv, tibble(
+    variant = name,
+    full_fit = if (length(f$convergence) > 0) paste(f$convergence, collapse = " ") else "none",
+    full_fit_inner = f$convergence_inner,
+    folds = n_distinct(fp$fold),
+    folds_not_converged = n_distinct(fp$fold[fp$convergence != 0]),
+    folds_inner_not_converged = n_distinct(fp$fold[fp$convergence_inner != 0])
+  ))
+}
+as.data.frame(bayes_conv)
+```
+
+### Parameters
+
+```{r}
+# One row per variant and range condition: the group parameters, the
+# population of sigma (exp(mu) is the population median of sigma in points per
+# second, tau the SD of log sigma) and the marginal NLL.
+bayes_params <- tibble()
+for (name in names(bayes_fits)) {
+  f <- bayes_fits[[name]]
+  bayes_params <- bind_rows(bayes_params, tibble(
+    variant = name, label = bayes_variants[[name]]$label, range = names(f$s0),
+    s0 = unname(f$s0), q = unname(f$q[names(f$s0)]), lambda = unname(f$lambda[names(f$s0)]),
+    sigma_pop = unname(exp(f$mu[names(f$s0)])), tau = unname(f$tau[names(f$s0)]), nll = f$nll
+  ))
+}
+bayes_params %>% mutate(across(where(is.numeric), \(x) round(x, 3))) %>% as.data.frame()
+```
+
+### Out-of-sample log-likelihood
+
+Held-out log-likelihood per model: the sum over every trial of the log probability the model gave to the choice that was made, from a fit that did not see that trial.
+
+```{r}
+# One row per variant and trial: the log-likelihood of the choice that was made.
+bayes_cv_ll <- tibble()
+for (name in names(bayes_cv)) {
+  p <- bayes_cv[[name]]$pred
+  bayes_cv_ll <- bind_rows(bayes_cv_ll, tibble(variant = name, Study = p$Study, Subject = p$Subject, WN = p$WN,
+                                                 Trial = p$Trial, ChooseL = p$ChooseL, ll = heldout_loglik(p)))
+}
+
+# Per variant: the total, the mean per trial, and the mean per trial in every
+# study and range condition.
+cv_total <- bayes_cv_ll %>% group_by(variant) %>%
+  summarise(total_ll = sum(ll), per_trial = mean(ll), n_trials = n(), .groups = "drop")
+cv_cells <- bayes_cv_ll %>% group_by(variant, Study, WN) %>%
+  summarise(per_trial = mean(ll), .groups = "drop") %>%
+  pivot_wider(names_from = c(Study, WN), values_from = per_trial, names_prefix = "S")
+
+# Per variant and subject: the subject's total, and its difference from the
+# subject's total under the main model.
+bayes_subj_ll <- bayes_cv_ll %>% group_by(variant, Subject) %>% summarise(ll = sum(ll), .groups = "drop")
+ref_ll   <- bayes_subj_ll %>% filter(variant == "cond_lam") %>% select(Subject, ll_ref = ll)
+cv_diff <- bayes_subj_ll %>% left_join(ref_ll, by = "Subject") %>% mutate(d = ll - ll_ref) %>%
+  group_by(variant) %>%
+  summarise(diff_total = sum(d), diff_mean = mean(d), diff_se = sd(d) / sqrt(n()), .groups = "drop")
+
+bayes_cv_table <- cv_total %>% left_join(cv_cells, by = "variant") %>% left_join(cv_diff, by = "variant") %>%
+  mutate(label = sapply(variant, function(v) bayes_variants[[v]]$label)) %>%
+  relocate(label, .after = variant)
+bayes_cv_table %>% mutate(across(where(is.numeric), \(x) round(x, 4))) %>% as.data.frame()
+```
+
+## Figures
+
+### Parameter recovery
+
+Simulate 20 data sets on the real trial structure (true $q$, shared $\lambda$ and the population $\mu$ and $\tau$ per range condition drawn at random, each subject's noise drawn from that population) and refit each from scratch with the same procedure.
+
+```{r, fig.width=2 * .figw, fig.height=3 * .figh}
+recovery <- readRDS(file.path(bayes_dir, "parameter_recovery.rds"))
+
+# True and recovered values over every data set: one row per participant
+# (sigma) and one row per range condition (the group parameters). lambda is
+# shared by the two conditions, so it has one point per data set.
+bayes_rec_sigma <- tibble()
+bayes_rec_group <- tibble()
+for (r in recovery) {
+  bayes_rec_sigma <- bind_rows(bayes_rec_sigma, r$sigma)
+  bayes_rec_group <- bind_rows(bayes_rec_group, r$group)
+}
+bayes_rec_lambda <- bayes_rec_group %>% filter(WN == "Narrow")
+
+cat("data sets:", length(recovery), "\n")
+for (s in 1:2) {
+  x <- bayes_rec_sigma %>% filter(Study == s)
+  cat(sprintf("sigma, Study %d: r(log) = %.3f, median |relative error| = %.3f\n", s,
+              cor(log(x$true), log(x$recovered)), median(abs(x$recovered - x$true) / x$true)))
+}
+cat(sprintf("q:  r = %.3f, median |recovered - true| = %.3f\n",
+            cor(bayes_rec_group$true_q, bayes_rec_group$rec_q), median(abs(bayes_rec_group$rec_q - bayes_rec_group$true_q))))
+cat(sprintf("lambda: r(log) = %.3f, median |log(recovered / true)| = %.3f\n",
+            cor(log(bayes_rec_lambda$true_lambda), log(bayes_rec_lambda$rec_lambda)),
+            median(abs(log(bayes_rec_lambda$rec_lambda / bayes_rec_lambda$true_lambda)))))
+cat(sprintf("mu:  r = %.3f, median |recovered - true| = %.3f\n",
+            cor(bayes_rec_group$true_mu, bayes_rec_group$rec_mu), median(abs(bayes_rec_group$rec_mu - bayes_rec_group$true_mu))))
+cat(sprintf("tau: r = %.3f, median |recovered - true| = %.3f\n",
+            cor(bayes_rec_group$true_tau, bayes_rec_group$rec_tau), median(abs(bayes_rec_group$rec_tau - bayes_rec_group$true_tau))))
+
+# The supplement's figure (plot_parameter_recovery() is in code/utilities/).
+# 3 rows x 2 columns.
+fig_recovery <- plot_parameter_recovery(bayes_rec_sigma, bayes_rec_group)
+ggsave(file.path(fig_dir, "parameter_recovery_bayesian.pdf"), fig_recovery, width = 2 * .figw, height = 3 * .figh)
+fig_recovery
+```
+
+### Attention weights of the model variants
+
+The attention weights that each variant produces out of sample, estimated like the main model's in the Attribute-Level Attention section.
+
+```{r}
+bayes_paper_variants <- c("cond_lam", "cond_lam1", "type_lam", "zero", "flat")   # the variants in the paper
+
+# One weights table per variant, named by variant.
+bayes_weights_variants <- list()
+for (name in bayes_paper_variants) {
+  bayes_weights_variants[[name]] <- read_simulated_weights(name)
+}
+
+# The data's weights (weights_data_main: posterior median and 95% HDI of every
+# cell, from the main model), plus the posterior SD of every cell as `se`,
+# for the noise floor of the table's error column.
+bayes_weights_data <- weights_data_main
+bayes_weights_data$se <- NA_real_
+for (i in 1:nrow(bayes_weights_data)) {
+  bayes_weights_data$se[i] <- sd(aw_draws(main_draws, as.character(bayes_weights_data$WN[i]), bayes_weights_data$cell[i]))
+}
+
+# How the fits of the simulated choices went: number of fits per variant and
+# range condition, hours per fit, and the worst diagnostics over the fits.
+bayes_sim_diag <- tibble()
+for (name in bayes_paper_variants) {
+  for (rng in c("Narrow", "Wide")) {
+    d <- tibble()
+    for (f in sim_draws_files(name, rng)) {
+      x <- readRDS(f)
+      d <- bind_rows(d, tibble(hours = x$elapsed_hours, divergent = x$n_divergent, treedepth = x$n_max_treedepth,
+                               max_rhat = max(x$summary$rhat), min_ess_bulk = min(x$summary$ess_bulk)))
+    }
+    bayes_sim_diag <- bind_rows(bayes_sim_diag, tibble(
+      variant = name, range = rng, reps = nrow(d), hours_mean = round(mean(d$hours), 1),
+      divergent = sum(d$divergent), treedepth = sum(d$treedepth),
+      max_rhat = round(max(d$max_rhat), 3), min_ess_bulk = round(min(d$min_ess_bulk))
+    ))
+  }
+}
+as.data.frame(bayes_sim_diag)
+```
+
+The supplementary figure (`figures/bayesian_model_supp.pdf`): four panels, each with the data's weights (points with 95% intervals) and one variant's weights (lines).
+
+```{r, fig.width=2 * .figw, fig.height=2 * .figh}
+p_cond_lam1 <- plot_variant_overlay(bayes_weights_data, bayes_weights_variants$cond_lam1, "Per-condition prior, no loss aversion")
+p_type_lam  <- plot_variant_overlay(bayes_weights_data, bayes_weights_variants$type_lam,  "Per-type prior")
+p_zero      <- plot_variant_overlay(bayes_weights_data, bayes_weights_variants$zero,      "Zero prior")
+p_flat      <- plot_variant_overlay(bayes_weights_data, bayes_weights_variants$flat,      "Flat prior")
+
+# 2 rows x 2 columns, one Range legend for all four panels.
+fig_bayes_variants <- wrap_plots(p_cond_lam1, p_type_lam, p_zero, p_flat, ncol = 2) + plot_layout(guides = "collect")
+ggsave(file.path(fig_dir, "bayesian_model_supp.pdf"), fig_bayes_variants, width = 2 * .figw, height = 2 * .figh)
+fig_bayes_variants
+```
+
+## Tables
+
+The supplement's table of estimates (`tables/bayesian_model_fits.tex`): a booktabs tabular that the paper `\input`s into a table environment.
+
+```{r}
+# The paper's table of estimates.
+fits_titles <- c(cond_lam  = "Per-Condition Prior",
+                 cond_lam1 = "\\shortstack[l]{Per-Condition Prior\\\\No Loss Aversion}",
+                 type_lam  = "Per-Type Prior",
+                 zero      = "Zero Prior",
+                 flat      = "Flat Prior")
+fits_ll <- setNames(bayes_cv_table$total_ll, bayes_cv_table$variant)
+
+# Difference in out-of-sample log-likelihood from the main model.
+fmt_delta_p <- function(name) {
+  if (name == "cond_lam") return("--")
+  x  <- bayes_subj_ll %>% filter(variant %in% c(name, "cond_lam")) %>% pivot_wider(names_from = variant, values_from = ll)
+  p  <- t.test(x[[name]], x[["cond_lam"]], paired = TRUE)$p.value
+  p_txt <- if (p < 0.001) formatC(p, format = "e", digits = 0) else sprintf("%.3f", p)
+  sprintf("%.2f (%s)", mean(x[[name]] - x[["cond_lam"]]), p_txt)
+}
+
+# Prior variance in points^2 of one variant in one range condition.
+prior_variance <- function(name, rng) {
+  ref <- reference_distributions(boxlong, bayes_variants[[name]]$prior_ref) %>% filter(WN == rng)
+  ref <- ref[match(c("N", "B", "P"), as.character(ref$type)), ]
+  v   <- setNames((bayes_fits[[name]]$s0[[rng]] * ref$sd)^2, c("N", "B", "P"))
+  if (bayes_variants[[name]]$prior_ref == "cond") v <- unname(v[1])
+  v
+}
+
+# Variances as one string for a table cell, rounded to whole points^2.
+fmt_variance <- function(v) {
+  txt <- c()
+  for (x in v) {
+    if (x < 1e5) {
+      txt <- c(txt, sprintf("%.0f", x))
+    } else {
+      e   <- floor(log10(x))
+      txt <- c(txt, sprintf("$%.1f \\times 10^{%d}$", x / 10^e, e))
+    }
+  }
+  if (is.null(names(v))) return(txt)
+  stopifnot(isTRUE(all.equal(v[["N"]], v[["P"]])))
+  paste(txt[names(v) == "N"], txt[names(v) == "B"], sep = ", ")
+}
+
+# Attention-weight error of a variant.
+attn_error <- function(name) {
+  x <- bayes_weights_variants[[name]] %>% select(WN, cell, est_sim = estimate, se_sim = se) %>%
+    inner_join(bayes_weights_data %>% select(WN, cell, est_data = estimate, se_data = se), by = c("WN", "cell"))
+  stopifnot(nrow(x) == 36)
+  c(mae = mean(abs(x$est_sim - x$est_data)), floor = mean(sqrt(2 / pi) * sqrt(x$se_data^2 + x$se_sim^2)))
+}
+attn_errors <- sapply(names(fits_titles), attn_error)   # rows mae / floor, one column per variant
+floors      <- attn_errors["floor", ]
+floor_txt   <- if (max(floors) - min(floors) < 0.0005) sprintf("%.3f", mean(floors)) else
+  sprintf("between %.3f and %.3f", min(floors), max(floors))
+print(round(attn_errors, 4)); cat("noise floor (not in the table note):", floor_txt, "\n")
+
+# The tabular is customized here.
+fits_lines <- c("{\\setlength{\\tabcolsep}{3.5pt}%", "\\begin{tabular}{llrrrrrrrr}", "\\toprule",
+                paste("Model & Range & $\\sigma^2_p (\\text{NP}, \\text{B})$ & $q$ & $\\lambda$ & $\\exp(\\mu)$ & $\\tau$ & OOS-LL &",
+                      "\\shortstack[c]{$\\Delta^{\\text{OOS-LL}}_{\\text{Participants}}$\\\\(\\textit{p}-value)} &",
+                      "\\shortstack[c]{OOS-MAE\\\\Attn. Weights} \\\\"),
+                "\\midrule")
+for (name in names(fits_titles)) {
+  f <- bayes_fits[[name]]
+  # One lambda for both ranges in all five models, so one cell can hold it.
+  stopifnot(isTRUE(all.equal(f$lambda[["Narrow"]], f$lambda[["Wide"]])))
+  for (rng in c("Narrow", "Wide")) {
+    first <- rng == "Narrow"
+    cells <- c(
+      if (first) sprintf("\\multirow{2}{*}{%s}", fits_titles[[name]]) else "",
+      rng,
+      fmt_variance(prior_variance(name, rng)),
+      sprintf("%.2f", f$q[[rng]]),
+      if (first) sprintf("\\multirow{2}{*}{%.2f}", f$lambda[[rng]]) else "",
+      sprintf("%.2f", exp(f$mu[[rng]])),
+      sprintf("%.2f", f$tau[[rng]]),
+      if (first) sprintf("\\multirow{2}{*}{%.0f}", fits_ll[[name]]) else "",
+      if (first) sprintf("\\multirow{2}{*}{%s}", fmt_delta_p(name)) else "",
+      if (first) sprintf("\\multirow{2}{*}{%.3f}", attn_errors["mae", name]) else "")
+    fits_lines <- c(fits_lines, paste0(paste(cells, collapse = " & "), " \\\\"))
+  }
+  if (name != names(fits_titles)[length(fits_titles)]) fits_lines <- c(fits_lines, "\\midrule")
+}
+# The note spans the text width, in a smaller font, under the table.
+fits_note <- paste("\\textit{Note.} $\\sigma^2_p (\\text{NP}, \\text{B})$ jointly reports the prior variance for negative and positive",
+                   "attribute types, since by definition this was the same in these two attribute types. Then, it reports",
+                   "the prior variance for ambivalent attribute types, which had a wider range of possible values.",
+                   "For $\\Delta^{\\text{OOS-LL}}_{\\text{Participants}}$, we took the out-of-sample log-likelihood of every",
+                   "participant for every variant, then compared the difference between a variant's log-likelihood and the",
+                   "best model's log-likelihood across all participants (the mean difference per participant, with the",
+                   "p-value of a paired t-test across participants in parentheses).",
+                   "OOS-MAE Attn. Weights is the mean, over the 36 cells (value $\\times$ attribute type $\\times$ range),",
+                   "of the absolute difference between the attentional weight estimated from a variant's out-of-sample",
+                   "simulated choices and the data's attentional weight.")
+fits_lines <- c(fits_lines, "\\bottomrule", "\\end{tabular}}", "\\par\\medskip",
+                paste0("\\begin{minipage}{\\linewidth}\\footnotesize ", fits_note, "\\end{minipage}"))
+writeLines(fits_lines, file.path(tab_dir, "bayesian_model_fits.tex"))
+cat(fits_lines, sep = "\n")
+```
+
+## Text Output
+
+The statistics quoted in the model sections of the paper and of the supplement.
+
+```{r}
+# The main model: its fit, its fitted group parameters, and the boxes it was
+# fit to (prepare_boxes() drops the trials with a never-hovered box).
+bayes_best <- bayes_fits$cond_lam
+bayes_par  <- list(s0 = bayes_best$s0, q = bayes_best$q, lambda = bayes_best$lambda)
+bayes_prep <- prepare_boxes(boxlong, bayes_variants$cond_lam)
+```
+
+```{r}
+# Trials left out of the fit because one of their boxes was never hovered.
+save_text(sprintf("%s", format(bayes_prep$n_dropped, big.mark = ",")), "bayes_dropped_trials")
+```
+
+Numerical checks at the fitted parameters of the main model, for the supplement: how much the log-likelihood moves when the grid of utility values is made twice as fine, and when the grid of $\sigma$ values is doubled (60 to 120 points). The model code reads the grid settings (`GRID_FACTOR`, `SIGMA_GRID`) at the moment it is called, so each check changes a setting, recomputes the log-likelihood, and puts the setting back. Each total log-likelihood takes a few minutes.
+
+```{r}
+# The log-likelihood with the usual grids.
+nll_exact <- profile_total(bayes_prep, bayes_par)
+
+# The utility grid at half its usual spacing.
+GRID_FACTOR <- 0.25
+nll_fine    <- profile_total(bayes_prep, bayes_par)
+GRID_FACTOR <- 0.5
+
+# The sigma grid with 120 points in place of 60.
+grid_saved <- list(log = SIGMA_GRID_LOG, grid = SIGMA_GRID, mu = MU_BOUNDS)
+SIGMA_GRID_LOG <- seq(log(0.005), log(500), length.out = 120)
+SIGMA_GRID     <- exp(SIGMA_GRID_LOG)
+MU_BOUNDS      <- range(SIGMA_GRID_LOG)
+nll_sigma      <- profile_total(bayes_prep, bayes_par)
+SIGMA_GRID_LOG <- grid_saved$log
+SIGMA_GRID     <- grid_saved$grid
+MU_BOUNDS      <- grid_saved$mu
+
+save_text(fmt_sci(nll_sigma - nll_exact), "bayes_check_sigma_grid")
+save_text(fmt_sci(nll_fine - nll_exact),  "bayes_check_utility_grid")
+```
+
+```{r}
+# Held-out trials of the main model whose chosen option got a probability below
+# the 1e-12 floor applied in heldout_loglik (errors on easy trials).
+p_main   <- bayes_cv$cond_lam$pred
+p_chosen <- ifelse(p_main$ChooseL == 1, p_main$p_left_heldout, 1 - p_main$p_left_heldout)
+save_text(sprintf("%d of %s", sum(p_chosen < 1e-12), format(nrow(p_main), big.mark = ",")), "bayes_clipped_trials")
+```
+
+```{r}
+# How large is the out-of-sample log-likelihood that one participant
+# contributes to the model comparison? A participant's total is the sum, over
+# all of their trials, of the log probability that the main model gave to the
+# choice they made, when it was fit without that trial. A total is a sum over
+# trials.
+pred    <- bayes_cv$cond_lam$pred
+pred$ll <- heldout_loglik(pred)
+ll_part <- pred %>%
+  group_by(Subject, Study) %>%
+  summarise(total = sum(ll), .groups = "drop")
+
+by_study <- c()
+for (s in 1:2) {
+  x <- ll_part$total[ll_part$Study == s]
+  by_study <- c(by_study, sprintf("$M_{\\text{Study %d}} = %.2f$, $SD_{\\text{Study %d}} = %.2f$", s, mean(x), s, sd(x)))
+}
+save_text(paste(by_study, collapse = "; "), "bayes_participant_ll")
+```
+
+```{r}
+# Pearson r between true and recovered values.
+r_sigma <- c()
+for (s in 1:2) {
+  x <- bayes_rec_sigma %>% filter(Study == s)
+  r_sigma[s] <- cor(log(x$true), log(x$recovered))
+}
+save_text(sprintf("$r^{q} = %.2f$, $r^{\\mu} = %.2f$, $r^{\\tau} = %.2f$, and on the log scale $r^{\\lambda} = %.2f$, $r^{\\sigma_x}_{\\text{Study 1}} = %.2f$, $r^{\\sigma_x}_{\\text{Study 2}} = %.2f$",
+                  cor(bayes_rec_group$true_q, bayes_rec_group$rec_q), cor(bayes_rec_group$true_mu, bayes_rec_group$rec_mu),
+                  cor(bayes_rec_group$true_tau, bayes_rec_group$rec_tau),
+                  cor(log(bayes_rec_lambda$true_lambda), log(bayes_rec_lambda$rec_lambda)), r_sigma[1], r_sigma[2]),
+          "bayes_recovery")
+```
+
+Sampling noise by range condition. The statistic for the paper is the difference in the population median of
+$\sigma$, $\exp(\mu^{\text{Wide}}) - \exp(\mu^{\text{Narrow}})$ in points per
+second.
+
+```{r}
+set.seed(1)
+n_boot <- 1000
+
+# Every participant's log-likelihood on the sigma grid at the fitted group
+# parameters of the main model (participants x grid).
+ll_main <- grid_pass(bayes_prep, bayes_par)
+
+# Check: the population step on these rows reproduces the saved fit.
+for (cc in c("Narrow", "Wide")) {
+  pop <- fit_population(ll_main[bayes_prep$subjects$Subject[bayes_prep$subjects$WN == cc], , drop = FALSE])
+  cat(sprintf("%s: mu = %.4f (fit %.4f), tau = %.4f (fit %.4f)\n", cc, pop$mu, bayes_best$mu[[cc]], pop$tau, bayes_best$tau[[cc]]))
+}
+
+# Bootstrap: resample participants within each condition and refit (mu, tau).
+subs     <- split(bayes_prep$subjects$Subject, bayes_prep$subjects$WN)
+boot     <- tibble()
+not_conv <- 0
+for (b in 1:n_boot) {
+  row <- c()
+  for (cc in names(subs)) {
+    s   <- sample(subs[[cc]], replace = TRUE)
+    pop <- fit_population(ll_main[s, , drop = FALSE])
+    not_conv <- not_conv + (pop$convergence != 0)
+    row[paste0("mu_", cc)]  <- pop$mu
+    row[paste0("tau_", cc)] <- pop$tau
+  }
+  boot <- bind_rows(boot, as_tibble_row(row))
+}
+cat("population steps not converged:", not_conv, "of", 2 * n_boot, "\n")
+
+# Difference in the population median sigma (points per second), Wide minus
+# Narrow: point estimate from the full fit, 95% percentile interval from the
+# bootstrap. The log-scale difference and the bootstrap SDs are printed for
+# the record.
+boot <- boot %>% mutate(d_median = exp(mu_Wide) - exp(mu_Narrow), d_mu = mu_Wide - mu_Narrow)
+est  <- exp(bayes_best$mu[["Wide"]]) - exp(bayes_best$mu[["Narrow"]])
+ci   <- quantile(boot$d_median, c(0.025, 0.975))
+cat(sprintf("exp(mu): Narrow %.2f, Wide %.2f; difference %.2f [%.2f, %.2f]; log difference %.3f (bootstrap SD %.3f)\n",
+            exp(bayes_best$mu[["Narrow"]]), exp(bayes_best$mu[["Wide"]]), est, ci[1], ci[2],
+            bayes_best$mu[["Wide"]] - bayes_best$mu[["Narrow"]], sd(boot$d_mu)))
+boot %>% summarise(across(everything(), list(mean = mean, sd = sd))) %>% as.data.frame()
+
+save_text(sprintf("$\\Delta^{\\text{Wide} - \\text{Narrow}}_{\\exp(\\mu)} = %.2f\\ [%.2f, %.2f]$", est, ci[1], ci[2]),
+          "bayes_sigma_range")
+```
+
+---
+
+# Range Sensitivity
+
+A value-representation test rather than an attention test: does a given value difference move choice more in the Narrow range than in the Wide range? Choice is regressed on the three per-type value channels, each crossed with range and study, with subject-level random intercepts and slopes on the three channels.
+
+```{r}
+# Signed value per type (value only, no dwell time), for every trial.
+value_design <- boxlong %>%
+  group_by(Subject, Trial, type) %>%
+  summarise(SV = sum(signed_value), .groups = "drop") %>%
+  pivot_wider(names_from = type, values_from = SV, names_prefix = "SV_", values_fill = 0)
+
+val_dat <- pas %>%
+  transmute(Study = factor(Study), Subject, Trial, ChooseL, WN) %>%
+  left_join(value_design, by = c("Subject", "Trial"))
+
+fit_val <- glmmTMB(
+  ChooseL ~ (SV_P + SV_N + SV_B) * WN * Study + (1 + SV_P + SV_N + SV_B | Subject),
+  data = val_dat, family = binomial
+)
+```
+
+```{r}
+# Narrow and Study 1 are the reference levels, so each (type, range, study)
+# slope is a sum of coefficients:
+#   Narrow, Study 1: b_SV
+#   Wide,   Study 1: b_SV + b_SV:WNWide
+#   Narrow, Study 2: b_SV + b_SV:Study2
+#   Wide,   Study 2: b_SV + b_SV:WNWide + b_SV:Study2 + b_SV:WNWide:Study2
+# "Wide - Narrow" is the Wide terms that are not in the Narrow sum.
+slopes <- tibble()
+for (s in 1:2) {
+  for (tt in c("N", "B", "P")) {
+    sv <- paste0("SV_", tt)
+    narrow_terms <- c(sv, if (s == 2) paste0(sv, ":Study2"))
+    wide_terms   <- c(narrow_terms, paste0(sv, ":WNWide"), if (s == 2) paste0(sv, ":WNWide:Study2"))
+    for (q in c("Narrow", "Wide", "Wide - Narrow")) {
+      terms <- switch(q, "Narrow" = narrow_terms, "Wide" = wide_terms,
+                      "Wide - Narrow" = setdiff(wide_terms, narrow_terms))
+      ci <- coef_ci(fit_val, terms)
+      slopes <- bind_rows(slopes, tibble(
+        Study = paste0("Study ", s), type = tt, quantity = q,
+        estimate = ci[["estimate"]], lo = ci[["lo"]], hi = ci[["hi"]]
+      ))
+    }
+  }
+}
+slopes <- slopes %>% mutate(type = factor(type, levels = c("N", "B", "P")))
+
+slopes %>% mutate(across(c(estimate, lo, hi), \(x) round(x, 3)))
+```
+
+```{r, fig.width=2 * .figw, fig.height=1 * .figh}
+pdata_val <- slopes %>%
+  filter(quantity %in% c("Narrow", "Wide")) %>%
+  mutate(WN = factor(quantity, levels = c("Narrow", "Wide")),
+         Study = str_remove(Study, "Study "))
+
+p_val <- ggplot(pdata_val, aes(x = type, y = estimate, color = WN, shape = WN)) +
+  facet_wrap(~ Study, labeller = study_labels) +
+  geom_pointrange(aes(ymin = lo, ymax = hi), size = 0.8, linewidth = .linewidth,
+                  position = position_dodge(width = 0.5)) +
+  wn_scales +
+  labs(x = "Attribute Type", y = "Range Sensitivity (Slope)") + #(log-odds per 10 points)
+  .myPlot + strip_style + legend_right + theme(legend.direction = "vertical")
+
+# 1 row x 2 columns (Study 1, Study 2).
+ggsave(file.path(fig_dir, "range_sensitivity.pdf"), p_val, width = 2 * .figw, height = 1 * .figh)
+p_val
+```
+
+## Table
+
+```{r}
+save_tex(freq_columns(fit_val, "Frequentist (glmmTMB)"), "range_sensitivity",
+         sd_note(list(sds_freq(fit_val))))
+```
+
+## Text Output
+
+The statistic quoted in the Range Sensitivity paragraph of the paper.
+
+```{r text-range-sensitivity}
+# Wide minus Narrow value sensitivity (log-odds per 10 points) per type and
+# study, taken from the `slopes` table above (the SV x WNWide interaction,
+# plus its Study2 interaction for Study 2).
+out <- c()
+for (s in 1:2) {
+  for (tt in c("N", "B", "P")) {
+    r <- slopes %>% filter(Study == paste("Study", s), type == tt, quantity == "Wide - Narrow")
+    out <- c(out, paste0("$\\Delta^{\\text{Wide - Narrow}, ", tt, "}_{\\text{Study ", s, "}} = ",
+                         fmt_ci(r$estimate, r$lo, r$hi), "$"))
+  }
+}
+# One statistic per line (a blank line between them).
+save_text(paste(out, collapse = "\n\n"), "range_sensitivity_diff")
+```
