@@ -119,3 +119,9 @@ The four files in `data/` are the anonymised data of the two pre-registered stud
 ## Licence
 
 Code: MIT (see `LICENSE`).
+
+## System requirements
+
+- **Operating system:** tested on Linux (AlmaLinux 9.8, x86-64) on the Nibi cluster. It needs `bash` and `make`.
+- **Software:** R 4.5.0, a C++ compiler (both loaded by `module load StdEnv/2023 r/4.5.0` on Nibi), SLURM to run it on a cluster. See `renv.lock` for list of R packages and versions.
+- **Hardware:** The largest job requested 24 GB of memory and a single brms fit used up to 16 GB. The memory each step asks for is in `run_on_cluster.sh`.
